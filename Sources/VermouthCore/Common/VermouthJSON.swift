@@ -46,13 +46,7 @@ public enum VermouthJSON {
             }
 
             let wholeDate = Date(timeIntervalSince1970: Double(wholeSeconds))
-            let formatter = ISO8601DateFormatter()
-            if let utc = TimeZone(secondsFromGMT: 0) {
-                formatter.timeZone = utc
-            }
-            formatter.formatOptions = [.withInternetDateTime]
-
-            var wholeString = formatter.string(from: wholeDate)
+            var wholeString = wholeDate.ISO8601Format()
             if wholeString.hasSuffix("Z") {
                 wholeString.removeLast()
             }
@@ -70,24 +64,13 @@ public enum VermouthJSON {
             let container = try decoder.singleValueContainer()
             let raw = try container.decode(String.self)
 
-            let fractionalFormatter = ISO8601DateFormatter()
-            if let utc = TimeZone(secondsFromGMT: 0) {
-                fractionalFormatter.timeZone = utc
-            }
-            fractionalFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let parsed = fractionalFormatter.date(from: raw) {
+            // 默认写出的毫秒格式走值类型解析器，大型程序库无需逐条初始化 ICU formatter。
+            if let parsed = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(raw) {
                 let totalMs = Int64((parsed.timeIntervalSince1970 * 1000.0).rounded())
                 return Date(timeIntervalSince1970: Double(totalMs) / 1000.0)
             }
-
-            let standardFormatter = ISO8601DateFormatter()
-            if let utc = TimeZone(secondsFromGMT: 0) {
-                standardFormatter.timeZone = utc
-            }
-            standardFormatter.formatOptions = [.withInternetDateTime]
-            if let parsed = standardFormatter.date(from: raw) {
-                let wholeSeconds = Int64(parsed.timeIntervalSince1970.rounded())
-                return Date(timeIntervalSince1970: Double(wholeSeconds))
+            if let parsed = try? Date.ISO8601FormatStyle().parse(raw) {
+                return parsed
             }
 
             throw DecodingError.dataCorruptedError(

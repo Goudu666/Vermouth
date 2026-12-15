@@ -27,6 +27,22 @@ final class BottleStoreTests: XCTestCase {
         try super.tearDownWithError()
     }
 
+    func testLaunchUsesLatestArgumentsAndDoesNotRestoreRemovedEntry() throws {
+        var bottle = try store.createBottle(name: "Test")
+        let card = AppEntry(name: "Game", executablePath: "game.exe", isPinned: true)
+        bottle.apps = [card]
+        bottle.apps[0].arguments = ["--updated"]
+        try store.saveBottle(bottle)
+        let launch = try store.recordLaunch(bottleID: bottle.id, app: card)
+        XCTAssertEqual(launch.app.arguments, ["--updated"])
+        XCTAssertNotNil(launch.app.lastLaunchedAt)
+        XCTAssertEqual(try store.loadBottle(id: bottle.id), launch.bottle)
+        bottle.apps = []
+        try store.saveBottle(bottle)
+        XCTAssertThrowsError(try store.recordLaunch(bottleID: bottle.id, app: card))
+        XCTAssertTrue(try store.loadBottle(id: bottle.id).apps.isEmpty)
+    }
+
     // MARK: - Helpers
 
     private func makeFakeExternalPrefix(named folderName: String, withDriveC: Bool = true, withSystemReg: Bool = true) throws -> URL {

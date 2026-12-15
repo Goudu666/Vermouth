@@ -1,5 +1,16 @@
 import Foundation
 
+/// 一次扫描的结果与路径索引。界面可用程序 ID 查询规范路径，不必在每次重绘时重新解析符号链接。
+public struct ExecutableIndex: Equatable, Sendable {
+    public let executables: [DiscoveredExecutable]
+    public let canonicalPaths: [String: String]
+
+    public init(executables: [DiscoveredExecutable] = [], canonicalPaths: [String: String] = [:]) {
+        self.executables = executables
+        self.canonicalPaths = canonicalPaths
+    }
+}
+
 /// 容器内可执行程序与快捷方式扫描器：
 /// - Pass 1：解析开始菜单与桌面 `.lnk` 快捷方式（最高保真度，保留参数与工作目录）
 /// - Pass 2：有限深度扫描 `Program Files` 与 `Program Files (x86)` 中的 `.exe`
@@ -28,6 +39,11 @@ public final class ExecutableScanner: ExecutableScanning, Sendable {
     public init() {}
 
     public func scan(prefixPath: String) throws -> [DiscoveredExecutable] {
+        try scanIndex(prefixPath: prefixPath).executables
+    }
+
+    public func scanIndex(prefixPath: String) throws -> ExecutableIndex {
+        try Task.checkCancellation()
         let prefixURL = URL(fileURLWithPath: prefixPath, isDirectory: true).standardizedFileURL
         guard isDirectory(atPath: prefixURL.path) else {
             throw VermouthError.invalidPrefixPath(
@@ -38,40 +54,47 @@ public final class ExecutableScanner: ExecutableScanning, Sendable {
 
         let driveCURL = prefixURL.appendingPathComponent("drive_c", isDirectory: true)
         guard isDirectory(atPath: driveCURL.path) else {
-            return []
+            return ExecutableIndex()
         }
 
+        let driveRoot = canonicalKey(for: driveCURL.path)
+        let windowsPrefix = driveRoot.hasSuffix("/") ? "\(driveRoot)windows/" : "\(driveRoot)/windows/"
         var discoveredByCanonicalPath: [String: DiscoveredExecutable] = [:]
 
-        // Pass 1: Shortcuts (Start Menu & Desktop) — highest fidelity
-        let shortcutRoots = collectShortcutDirectories(driveCURL: driveCURL)
+        // 同一目标优先保留开始菜单的参数和工作目录，同级按目录遍历顺序选第一项。
+        let shortcutRoots = try collectShortcutDirectories(driveCURL: driveCURL)
         for (directoryURL, source) in shortcutRoots {
-            let lnkFiles = collectFiles(
+            let lnkFiles = try collectFiles(
                 in: directoryURL,
                 matchingExtension: "lnk",
                 maxDepth: Self.maxShortcutScanDepth,
                 skipDirectory: { _ in false }
             )
             for lnkURL in lnkFiles {
-                if let executable = parseShortcutExecutable(
+                try Task.checkCancellation()
+                guard let executable = parseShortcutExecutable(
                     lnkURL: lnkURL,
                     source: source,
-                    prefixURL: prefixURL,
-                    driveCURL: driveCURL
-                ) {
-                    insertIfHigherPriority(executable, into: &discoveredByCanonicalPath)
+                    prefixURL: prefixURL
+                ) else { continue }
+                let key = canonicalKey(for: executable.executablePath)
+                guard !key.hasPrefix(windowsPrefix) else { continue }
+                if let existing = discoveredByCanonicalPath[key],
+                   priorityRank(existing.source) <= priorityRank(source) {
+                    continue
                 }
+                discoveredByCanonicalPath[key] = executable
             }
         }
 
-        // Pass 2: Program Files & Program Files (x86) bounded recursive scan
+        // Program Files 只补充还没有快捷方式的程序。
         let programFilesRoots = [
             driveCURL.appendingPathComponent("Program Files", isDirectory: true),
             driveCURL.appendingPathComponent("Program Files (x86)", isDirectory: true),
         ]
 
         for rootURL in programFilesRoots where isDirectory(atPath: rootURL.path) {
-            let exeFiles = collectFiles(
+            let exeFiles = try collectFiles(
                 in: rootURL,
                 matchingExtension: "exe",
                 maxDepth: Self.maxProgramFilesScanDepth,
@@ -84,49 +107,58 @@ public final class ExecutableScanner: ExecutableScanning, Sendable {
             )
 
             for exeURL in exeFiles {
+                try Task.checkCancellation()
                 let fileName = exeURL.lastPathComponent
                 guard !Self.isNoiseExecutable(fileName: fileName) else {
                     continue
                 }
-                guard !isInsideWindowsSystemDirectory(exeURL.path, driveCURL: driveCURL) else {
-                    continue
-                }
 
                 let canonical = canonicalKey(for: exeURL.path)
-                if discoveredByCanonicalPath[canonical] != nil {
+                if canonical.hasPrefix(windowsPrefix) || discoveredByCanonicalPath[canonical] != nil {
                     continue
                 }
 
-                let architecture = (try? PEInspector.inspect(fileAtPath: exeURL.path))?.architecture ?? .unknown
                 let displayName = exeURL.deletingPathExtension().lastPathComponent
                 let workingDir = exeURL.deletingLastPathComponent().standardizedFileURL.path
 
-                let entry = DiscoveredExecutable(
+                discoveredByCanonicalPath[canonical] = DiscoveredExecutable(
                     name: displayName,
                     executablePath: exeURL.standardizedFileURL.path,
                     arguments: [],
                     workingDirectory: workingDir,
-                    source: .programFilesScan,
-                    architecture: architecture
+                    source: .programFilesScan
                 )
-                insertIfHigherPriority(entry, into: &discoveredByCanonicalPath)
             }
         }
 
-        return discoveredByCanonicalPath.values.sorted { lhs, rhs in
+        // 去重后再读 PE 头，同一游戏有多个启动入口也只读一次。
+        var executables: [DiscoveredExecutable] = []
+        var canonicalPaths: [String: String] = [:]
+        executables.reserveCapacity(discoveredByCanonicalPath.count)
+        canonicalPaths.reserveCapacity(discoveredByCanonicalPath.count)
+        for (path, candidate) in discoveredByCanonicalPath {
+            try Task.checkCancellation()
+            var entry = candidate
+            entry.architecture = (try? PEInspector.inspect(fileAtPath: entry.executablePath))?.architecture ?? .unknown
+            canonicalPaths[entry.id] = path
+            executables.append(entry)
+        }
+        executables.sort { lhs, rhs in
             let nameOrder = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
             if nameOrder != .orderedSame {
                 return nameOrder == .orderedAscending
             }
             return lhs.executablePath.lowercased() < rhs.executablePath.lowercased()
         }
+        try Task.checkCancellation()
+        return ExecutableIndex(executables: executables, canonicalPaths: canonicalPaths)
     }
 
     // MARK: - Shortcut Discovery & Parsing
 
     private func collectShortcutDirectories(
         driveCURL: URL
-    ) -> [(URL, DiscoveredExecutable.DiscoverySource)] {
+    ) throws -> [(URL, DiscoveredExecutable.DiscoverySource)] {
         var directories: [(URL, DiscoveredExecutable.DiscoverySource)] = []
         var seenCanonicalDirs = Set<String>()
 
@@ -154,6 +186,7 @@ public final class ExecutableScanner: ExecutableScanning, Sendable {
            )
         {
             for userDir in userEntries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                try Task.checkCancellation()
                 let values = try? userDir.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
                 guard values?.isDirectory == true, values?.isSymbolicLink != true else {
                     continue
@@ -181,8 +214,7 @@ public final class ExecutableScanner: ExecutableScanning, Sendable {
     private func parseShortcutExecutable(
         lnkURL: URL,
         source: DiscoveredExecutable.DiscoverySource,
-        prefixURL: URL,
-        driveCURL: URL
+        prefixURL: URL
     ) -> DiscoveredExecutable? {
         let shortcutStem = lnkURL.deletingPathExtension().lastPathComponent
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -207,18 +239,8 @@ public final class ExecutableScanner: ExecutableScanning, Sendable {
         }
 
         let targetURL = URL(fileURLWithPath: resolvedTargetPath).standardizedFileURL
-        guard isRegularFile(atPath: targetURL.path) else {
-            return nil
-        }
-
-        let targetFileName = targetURL.lastPathComponent
-        guard targetFileName.lowercased().hasSuffix(".exe") else {
-            return nil
-        }
-        guard !Self.isNoiseExecutable(fileName: targetFileName) else {
-            return nil
-        }
-        guard !isInsideWindowsSystemDirectory(targetURL.path, driveCURL: driveCURL) else {
+        guard !Self.isNoiseExecutable(fileName: targetURL.lastPathComponent),
+              isRegularFile(atPath: targetURL.path) else {
             return nil
         }
 
@@ -238,7 +260,6 @@ public final class ExecutableScanner: ExecutableScanning, Sendable {
         }
 
         let parsedArgs = Self.parseWindowsArguments(linkInfo.arguments)
-        let architecture = (try? PEInspector.inspect(fileAtPath: targetURL.path))?.architecture ?? .unknown
         let displayName = shortcutStem.isEmpty
             ? targetURL.deletingPathExtension().lastPathComponent
             : shortcutStem
@@ -248,8 +269,7 @@ public final class ExecutableScanner: ExecutableScanning, Sendable {
             executablePath: targetURL.path,
             arguments: parsedArgs,
             workingDirectory: workingDirectory,
-            source: source,
-            architecture: architecture
+            source: source
         )
     }
 
@@ -276,42 +296,48 @@ public final class ExecutableScanner: ExecutableScanning, Sendable {
         matchingExtension targetExtension: String,
         maxDepth: Int,
         skipDirectory: (String) -> Bool
-    ) -> [URL] {
+    ) throws -> [URL] {
         var collected: [URL] = []
         let expectedExt = targetExtension.lowercased()
 
-        func walk(_ directory: URL, depth: Int) {
-            guard depth <= maxDepth else { return }
+        func walk(_ directory: URL, depth: Int) throws {
+            try Task.checkCancellation()
             guard let entries = try? FileManager.default.contentsOfDirectory(
                 at: directory,
-                includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey],
+                includingPropertiesForKeys: [.fileResourceTypeKey],
                 options: [.skipsHiddenFiles]
             ) else {
                 return
             }
 
-            let sortedEntries = entries.sorted { $0.lastPathComponent < $1.lastPathComponent }
-            for entry in sortedEntries {
-                let values = try? entry.resourceValues(
-                    forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
-                )
-                // Do not traverse symlinks during recursive walks to avoid loops or prefix escapes
-                if values?.isSymbolicLink == true {
+            // 大型游戏目录中绝大多数都是资源文件。先过滤，再按文件名排序，保留原有深度优先顺序。
+            var candidates: [(name: String, url: URL, directory: Bool)] = []
+            for entry in entries {
+                try Task.checkCancellation()
+                guard let type = try? entry.resourceValues(forKeys: [.fileResourceTypeKey]).fileResourceType else {
                     continue
                 }
-                if values?.isDirectory == true {
-                    if depth < maxDepth && !skipDirectory(entry.lastPathComponent) {
-                        walk(entry, depth: depth + 1)
+                if type == .directory, depth < maxDepth {
+                    let name = entry.lastPathComponent
+                    if !skipDirectory(name) {
+                        candidates.append((name, entry, true))
                     }
-                } else if values?.isRegularFile == true {
-                    if entry.pathExtension.lowercased() == expectedExt {
-                        collected.append(entry)
-                    }
+                } else if type == .regular, entry.pathExtension.lowercased() == expectedExt {
+                    candidates.append((entry.lastPathComponent, entry, false))
+                }
+                // .symbolicLink 不进入候选列表，避免递归越界和目录环。
+            }
+            candidates.sort { $0.name < $1.name }
+            for candidate in candidates {
+                if candidate.directory {
+                    try walk(candidate.url, depth: depth + 1)
+                } else {
+                    collected.append(candidate.url)
                 }
             }
         }
 
-        walk(rootDirectory, depth: 0)
+        try walk(rootDirectory, depth: 0)
         return collected
     }
 
@@ -372,29 +398,6 @@ public final class ExecutableScanner: ExecutableScanning, Sendable {
             arguments.append(current)
         }
         return arguments
-    }
-
-    private func isInsideWindowsSystemDirectory(_ unixPath: String, driveCURL: URL) -> Bool {
-        let canonicalFile = URL(fileURLWithPath: unixPath).resolvingSymlinksInPath().standardizedFileURL.path.lowercased()
-        let canonicalDriveC = driveCURL.resolvingSymlinksInPath().standardizedFileURL.path.lowercased()
-        let windowsPrefix = canonicalDriveC.hasSuffix("/")
-            ? "\(canonicalDriveC)windows/"
-            : "\(canonicalDriveC)/windows/"
-        return canonicalFile.hasPrefix(windowsPrefix)
-    }
-
-    private func insertIfHigherPriority(
-        _ candidate: DiscoveredExecutable,
-        into map: inout [String: DiscoveredExecutable]
-    ) {
-        let key = canonicalKey(for: candidate.executablePath)
-        if let existing = map[key] {
-            if priorityRank(candidate.source) < priorityRank(existing.source) {
-                map[key] = candidate
-            }
-        } else {
-            map[key] = candidate
-        }
     }
 
     private func priorityRank(_ source: DiscoveredExecutable.DiscoverySource) -> Int {

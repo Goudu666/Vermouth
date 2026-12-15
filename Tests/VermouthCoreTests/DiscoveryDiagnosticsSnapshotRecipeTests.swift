@@ -60,6 +60,11 @@ final class DiscoveryDiagnosticsSnapshotRecipeTests: XCTestCase {
             workingDir: #"C:\Program Files (x86)\MyGame"#,
             arguments: #"-windowed "My Profile""#
         ).write(to: startMenuPrograms.appendingPathComponent("My Game Launcher.lnk"))
+        // 同优先级的重复快捷方式应按名称选第一个，不能取决于目录返回顺序。
+        try makeMinimalLnk(
+            targetPath: #"C:\Program Files (x86)\MyGame\game.exe"#,
+            arguments: "-duplicate"
+        ).write(to: startMenuPrograms.appendingPathComponent("ZZ Duplicate.lnk"))
         try makeMinimalLnk(
             targetPath: #"C:\Program Files (x86)\MyGame\game.exe"#
         ).write(to: startMenuPrograms.appendingPathComponent("Uninstall MyGame.lnk"))
@@ -75,13 +80,14 @@ final class DiscoveryDiagnosticsSnapshotRecipeTests: XCTestCase {
             arguments: "-desktop-fallback"
         ).write(to: publicDesktop.appendingPathComponent("Desktop Duplicate.lnk"))
 
-        let scanner = ExecutableScanner()
-        let discovered = try scanner.scan(prefixPath: prefixURL.path)
+        let index = try ExecutableScanner().scanIndex(prefixPath: prefixURL.path)
+        let discovered = index.executables
 
         XCTAssertEqual(discovered.count, 2, "Should find only My Game Launcher (via .lnk) and tool64 (via scan)")
         XCTAssertEqual(discovered.map(\.name), ["My Game Launcher", "tool64"])
 
         let gameEntry = try XCTUnwrap(discovered.first { $0.name == "My Game Launcher" })
+        XCTAssertEqual(index.canonicalPaths[gameEntry.id], gameExe.resolvingSymlinksInPath().standardizedFileURL.path.lowercased())
         XCTAssertEqual(gameEntry.source, .startMenuShortcut)
         XCTAssertEqual(gameEntry.architecture, .x86_32)
         XCTAssertEqual(gameEntry.executablePath, gameExe.path)
@@ -92,6 +98,35 @@ final class DiscoveryDiagnosticsSnapshotRecipeTests: XCTestCase {
         XCTAssertEqual(toolEntry.source, .programFilesScan)
         XCTAssertEqual(toolEntry.architecture, .x86_64)
         XCTAssertEqual(toolEntry.executablePath, toolExe.path)
+    }
+
+    func testExecutableScannerSkipsSymlinksAndHonorsDepthLimit() throws {
+        let programs = tempRoot.appendingPathComponent("drive_c/Program Files", isDirectory: true)
+        let boundary = programs.appendingPathComponent("A/B/C/D", isDirectory: true)
+        let deeper = boundary.appendingPathComponent("E", isDirectory: true)
+        try FileManager.default.createDirectory(at: deeper, withIntermediateDirectories: true)
+        try Data().write(to: boundary.appendingPathComponent("Game.EXE"))
+        let hidden = deeper.appendingPathComponent("Extra.exe")
+        try Data().write(to: hidden)
+        try FileManager.default.createSymbolicLink(at: programs.appendingPathComponent("Alias.exe"), withDestinationURL: hidden)
+        try FileManager.default.createSymbolicLink(at: programs.appendingPathComponent("Shortcut"), withDestinationURL: deeper)
+
+        let discovered = try ExecutableScanner().scan(prefixPath: tempRoot.path)
+        XCTAssertEqual(discovered.map(\.name), ["Game"])
+    }
+
+    func testExecutableScannerHonorsCancelledTask() async {
+        let path = tempRoot.path
+        let scan = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try ExecutableScanner().scan(prefixPath: path)
+        }
+        do {
+            _ = try await scan.value
+            XCTFail("已取消的扫描不应返回结果")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
     }
 
     func testExecutableScannerRejectsMissingPrefixAndHandlesEmptyPrefix() throws {

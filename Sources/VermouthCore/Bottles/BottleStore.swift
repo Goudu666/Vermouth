@@ -100,6 +100,21 @@ public final class BottleStore: BottleManaging, Sendable {
         }
     }
 
+    /// 只更新启动记录。CLI 可能已修改参数或移除卡片，不能把界面旧副本写回磁盘。
+    public func recordLaunch(bottleID: UUID, app: AppEntry) throws -> (bottle: Bottle, app: AppEntry) {
+        try withLock {
+            var bottle = try loadBottleUnlocked(id: bottleID)
+            guard let index = bottle.apps.firstIndex(where: { $0.id == app.id }) else {
+                throw VermouthError.launchTargetNotFound(path: app.executablePath)
+            }
+            let now = VermouthJSON.currentTimestamp()
+            bottle.apps[index].lastLaunchedAt = now
+            bottle.updatedAt = now
+            try VermouthJSON.writeAtomically(bottle, to: paths.bottleConfigURL(id: bottleID))
+            return (bottle, bottle.apps[index])
+        }
+    }
+
     public func renameBottle(id: UUID, newName: String) throws -> Bottle {
         try withLock {
             let trimmedName = try validateBottleName(newName)
