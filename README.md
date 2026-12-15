@@ -41,6 +41,10 @@ flowchart LR
 
 ## 核心特性（v0.1）
 
+默认打开程序库。拖入 `.exe` 或 `.msi` 添加程序，双击卡片启动。也可以按程序名或文件名搜索，只有一条匹配时按回车就能启动。首页右上角可再次启动最近使用的程序。按 ⇧⌘A 切换到高级模式，查看容器、转译配置和日志。
+
+[Apple M5 上的启动器实测与测试条件](docs/STATUS.md#性能实测)
+
 - **环境预检与多源引擎管理**：只读检测 Apple Silicon、macOS 14+、Rosetta 2、Homebrew、Winetricks 与多套本机 Wine 引擎（平等支持新 WoW64 单二进制 `wine-stable` 11.x、`wine@staging`、`Wine Crossover.app` 与自定义引擎目录），自动识别 32/64 位、`MSync` 与 `WINEDLLPATH_PREPEND` 能力。
 - **容器全生命周期管理**：每个容器由独立 `WINEPREFIX` 与人类可读 `bottle.json` 组成，支持新建、重命名、APFS 克隆、外部前缀安全导入（防误删隔离保护）、Windows 目标版本切换、Retina DPI 缩放、虚拟桌面、Apple **Metal Performance HUD** 开关与**中文环境（UTF-8 Locale + CJK 字体链接）一键补全**。
 - **容器级图形转译层切换**：支持按容器无损切换 `WineD3D`（DX7/8/9 兜底）、`DXVK-macOS`（Vulkan → MoltenVK → Metal）与 `DXMT`（DX10/11 → Metal 直译）；支持官方 GitHub Releases 在线拉取与本地归档导入，自动识别 `WINEDLLPATH_PREPEND` 零拷贝模式与容器 DLL 备份覆盖/回滚模式。

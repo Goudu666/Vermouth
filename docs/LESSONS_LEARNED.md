@@ -35,6 +35,9 @@
 | **L-020** | 图形包与诊断（Steam 真机排障） | ① Gcenx `dxvk-macOS-async-v1.10.3-20230507-repack` 只有 `d3d10core`/`d3d11`、没有 `dxgi`，部署到 Wine Stable 11 后 DXVK 报 `D3D11CoreCreateDevice: Adapter is not a DXVK adapter`（L-002 的「交由 WineD3D 兜底」只对 d3d9 成立）；② 同一 release 的 `-repack` 与 `-repack-builtin` 两个资产按 tag 生成同一个包 id 和安装目录，版本库把两者都显示为「已安装」，后装的会覆盖先装的；③ Steam 自带的 `bin\gldriverquery.exe` 缺 `SDL2.dll` 被当成红色主诊断。 | ① `nativeDLLs` 的 DXVK 包含 `d3d11`/`d3d10core` 却缺 `dxgi` 时，部署与每次启动都输出 `graphicsPackageIncomplete` 警告，UI 标注「缺 dxgi.dll」；② 远端资产的「已安装」判断按来源 URL 精确匹配，同 tag 多资产时非主资产的版本号带上资产后缀，主资产保持原 id；③ 已知无害报错写进 `KnownBenignLogLines` 规则表（按导入方程序名 + DLL 名匹配，不用 hash），诊断忽略、控制台降为 info。 |
 | **L-021** | 自定义引擎依赖 | 单独拷出来的 Sikarugir `wswine.bundle` 登记成功，运行时才报 `dyld: Library not loaded: @rpath/libinotify.0.dylib`。 | `registerCustomEngine` 必须用 Clean-Room Mach-O 解析检查 `bin/wine`、`bin/wineserver`、`x86_64-unix/ntdll.so` 的 `@rpath`/`@loader_path` 必需依赖（弱依赖不算），缺库时拒绝登记并列出缺的库；不依赖 `otool`（用户机器常无 Xcode/CLT）；不放进自动发现路径，避免引擎静默消失。 |
 | **L-022** | App 与磁盘状态 | `vermouth graphics set` 或手改 `bottle.json` 后，运行中的 App 仍显示旧图形包，且用内存里的旧 bottle 启动；`applyBackend` 用调用方传入的旧副本整份写回，会覆盖别处的修改。 | 只改部分字段的写操作必须先从磁盘重读再改（`applyBackend` 已改）；App 启动程序前从磁盘重读 bottle、图形包与缺失的引擎，回到前台时重载显示状态。 |
+| **L-023** | 跨平台目录扫描 | Linux CI 49655145406 中，单独读取 `fileResourceTypeKey` 后，程序与快捷方式样例均返回空列表，macOS 同版本通过。 | macOS 可用预取的文件类型，Linux 使用 `isDirectoryKey`、`isRegularFileKey` 和 `isSymbolicLinkKey`。递归发现要保留符号链接排除、深度上限与快捷方式优先级。 |
+| **L-024** | 程序身份与陈旧写回 | 克隆容器保留 `AppEntry.id`，单凭程序 ID 会混淆两张卡片。旧启动路径还会用界面副本覆盖 CLI 更新的参数。 | 跨容器定位使用容器 ID 和程序 ID。启动记录只修改最新条目的时间，禁止恢复已删除条目。 |
+| **L-025** | 高频日志 | 逐行编译正则、主线程反复分类、逐条移除数组首项会放大日志量对界面的影响。 | 合并展示更新时保留首批和退出事件，滚动窗口淘汰的行仍参与实时诊断。新增判定规则时同步维护对应候选片段，避免预筛选漏报。 |
 
 ---
 
@@ -71,3 +74,8 @@
 - **根因**：① `LiveCommandRunner` 用 `read(upToCount:)` 读管道导致日志不实时（真实产品 bug）；② 环境继承测试用 `resolvingSymlinksInPath()` 求期望路径，在 macOS 上被 `/private` 前缀差异坑；③ Linux 专属的 SIGTERM 掩码与 FoundationNetworking 下载任务 stub 崩溃。
 - **处理与沉淀**：改为 `read(2)` 并新增首行时延回归测试；测试改用 `realpath(3)`；Linux 取消改发 SIGKILL，HTTP 下载 stub 测试在 Linux 跳过并注明原因；CI 新增 `core-linux` 快速任务。沉淀为 **L-017、L-018**。
 
+
+### 2026-12-16 · 程序库与运行管线
+
+- 独立分支整合两条已公开的开发线，随后优化引擎发现、持久化、程序扫描和日志处理。见 [M5 实测](STATUS.md#性能实测)。
+- 首次 macOS 通过，Linux 两项扫描测试失败。保留 macOS 快速路径，恢复 Linux 逐项类型判断后，CI 49655779359 的 Linux 通过。该轮 macOS 和打包均未取得托管 runner，代码未在这两个任务执行。本机 Release 构建和签名通过。平台差异、程序身份和日志窗口分别记录在 L-023 至 L-025。

@@ -442,6 +442,16 @@ public struct RecipeApplicationPlan: Equatable, Sendable {
 
 ## 3. 核心服务协议（Service Contracts）
 
+以下批处理接口位于具体实现上，保留原有逐行协议和注入方式。
+
+| 类型与方法 | 返回值与使用范围 |
+|---|---|
+| `EngineManager.defaultEngine(in:)` | 接受本轮的 `[WineEngine]`，异步读取首选引擎，返回 `WineEngine?` |
+| `BottleStore.recordLaunch(bottleID:app:)` | 在同一把锁内重读目标、更新时间并返回最新的 `(bottle: Bottle, app: AppEntry)`，卡片已删除则报错 |
+| `ExecutableScanner.scanIndex(prefixPath:)` | 返回 `ExecutableIndex`，包含有序程序和以程序 ID 为键的规范路径表。任务取消时可抛出 `CancellationError` |
+| `WineRunner.launchBatches(_:)` | 返回 `AsyncThrowingStream<[LogLine], Error>`，每批已写入可用日志文件，最后一个系统事件携带退出码 |
+| `ConsolePipeline.consume(_:)` | 接收一次启动的批量流，向主线程发送行及诊断更新，返回 `Int32?` 退出码 |
+
 ```swift
 public protocol EngineManaging: Sendable {
     func runPreflight() async -> PreflightReport
