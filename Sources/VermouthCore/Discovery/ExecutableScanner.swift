@@ -299,12 +299,19 @@ public final class ExecutableScanner: ExecutableScanning, Sendable {
     ) throws -> [URL] {
         var collected: [URL] = []
         let expectedExt = targetExtension.lowercased()
+        #if os(macOS)
+        let keys: [URLResourceKey] = [.fileResourceTypeKey]
+        #else
+        // swift-corelibs-foundation 的 fileResourceType 可能为空，沿用独立属性区分链接和文件。
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
+        #endif
+        let requested = Set(keys)
 
         func walk(_ directory: URL, depth: Int) throws {
             try Task.checkCancellation()
             guard let entries = try? FileManager.default.contentsOfDirectory(
                 at: directory,
-                includingPropertiesForKeys: [.fileResourceTypeKey],
+                includingPropertiesForKeys: keys,
                 options: [.skipsHiddenFiles]
             ) else {
                 return
@@ -314,15 +321,21 @@ public final class ExecutableScanner: ExecutableScanning, Sendable {
             var candidates: [(name: String, url: URL, directory: Bool)] = []
             for entry in entries {
                 try Task.checkCancellation()
-                guard let type = try? entry.resourceValues(forKeys: [.fileResourceTypeKey]).fileResourceType else {
-                    continue
-                }
-                if type == .directory, depth < maxDepth {
+                guard let values = try? entry.resourceValues(forKeys: requested) else { continue }
+                #if os(macOS)
+                let isDirectory = values.fileResourceType == .directory
+                let isFile = values.fileResourceType == .regular
+                #else
+                guard values.isSymbolicLink != true else { continue }
+                let isDirectory = values.isDirectory == true
+                let isFile = values.isRegularFile == true
+                #endif
+                if isDirectory, depth < maxDepth {
                     let name = entry.lastPathComponent
                     if !skipDirectory(name) {
                         candidates.append((name, entry, true))
                     }
-                } else if type == .regular, entry.pathExtension.lowercased() == expectedExt {
+                } else if isFile, entry.pathExtension.lowercased() == expectedExt {
                     candidates.append((entry.lastPathComponent, entry, false))
                 }
                 // .symbolicLink 不进入候选列表，避免递归越界和目录环。
