@@ -567,7 +567,7 @@ struct LibraryCard<MenuContent: View>: View {
                 .font(.caption)
                 .foregroundStyle(.green)
         } else if let last = item.app.lastLaunchedAt {
-            Text("上次运行 \(last.formatted(.relative(presentation: .named)))")
+            Text(VermouthFormatters.lastLaunch(last))
                 .font(.caption)
                 .foregroundStyle(.secondary)
         } else {

@@ -305,6 +305,11 @@ extension DiagnosticQuickFix {
 // MARK: - Formatting Helpers
 
 enum VermouthFormatters {
+    static func lastLaunch(_ date: Date) -> String {
+        let relative = date.formatted(.relative(presentation: .named).locale(Locale(identifier: "zh_CN")))
+        return "上次运行 · \(relative)"
+    }
+
     static func formatBytes(_ bytes: Int64) -> String {
         ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }

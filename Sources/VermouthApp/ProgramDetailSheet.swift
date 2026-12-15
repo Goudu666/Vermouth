@@ -168,7 +168,7 @@ struct ProgramDetailSheet: View {
             return "正在运行"
         }
         if let last = item.app.lastLaunchedAt {
-            return "上次运行 \(last.formatted(.relative(presentation: .named)))"
+            return VermouthFormatters.lastLaunch(last)
         }
         return "还没运行过 · 点「启动」试试"
     }
