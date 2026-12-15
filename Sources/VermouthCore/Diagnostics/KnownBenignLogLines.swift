@@ -30,11 +30,13 @@ public enum KnownBenignLogLines: Sendable {
     ]
 
     /// `err:module:import_dll Library SDL2.dll (which is needed by L"C:\\...\\gldriverquery.exe") not found`
-    private static let importDLLPattern =
+    private static let importDLLPattern = try! NSRegularExpression(pattern:
         #"(?i)err:module:import_dll\s+Library\s+([^\s("']+\.dll)\s+\(which is needed by\s+L?"(.+?)"\)"#
+    )
     /// `err:module:loader_init Importing dlls for L"C:\\...\\gldriverquery.exe" failed, status c0000135`
-    private static let loaderInitPattern =
+    private static let loaderInitPattern = try! NSRegularExpression(pattern:
         #"(?i)err:module:loader_init\s+Importing dlls for\s+L?"(.+?)"\s+failed"#
+    )
 
     /// 返回命中的无害规则；不是已知无害行时返回 `nil`。
     public static func match(_ line: String) -> KnownBenignImportFailure? {
@@ -58,10 +60,9 @@ public enum KnownBenignLogLines: Sendable {
         return (components.last.map(String.init) ?? windowsPath).lowercased()
     }
 
-    private static func captureGroups(in text: String, pattern: String) -> [String]? {
-        let regex = try! NSRegularExpression(pattern: pattern)
+    private static func captureGroups(in text: String, pattern: NSRegularExpression) -> [String]? {
         let nsText = text as NSString
-        guard let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: nsText.length)) else {
+        guard let match = pattern.firstMatch(in: text, range: NSRange(location: 0, length: nsText.length)) else {
             return nil
         }
         return (1..<match.numberOfRanges).map { nsText.substring(with: match.range(at: $0)) }

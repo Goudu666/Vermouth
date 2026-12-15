@@ -7,12 +7,17 @@ import Glibc
 import Musl
 #endif
 
+/// 支持一次交付同一轮管道读取中的完整行。自定义调度器仍可只实现逐行接口。
+protocol BatchedCommandRunning: CommandRunning {
+    func streamBatches(_ request: CommandRequest) -> AsyncThrowingStream<[ProcessStreamChunk], Error>
+}
+
 /// 生产环境子进程调度器（严格遵循 L-009）：
 /// - 并发排空 `stdout` 与 `stderr` 双管道，杜绝 64KB 管道缓冲死锁
 /// - 按 `0x0A` (`\n`) 字节边界缓冲并容错解码 UTF-8（兼容 GBK/Shift-JIS 与跨块多字节字符）
 /// - 通过 `DispatchGroup` 同步双管道 EOF 与进程退出，确保 `.exited` 绝不早于最后一行日志发出
 /// - 绑定 `AsyncThrowingStream` 取消回调至 `process.terminate()`
-public final class LiveCommandRunner: CommandRunning, Sendable {
+public final class LiveCommandRunner: BatchedCommandRunning, Sendable {
     private static let readChunkSize = 16_384
     private static let maximumSingleLineBytes = 1_048_576
 
@@ -23,14 +28,16 @@ public final class LiveCommandRunner: CommandRunning, Sendable {
         var stderrLines: [String] = []
         var exitCode: Int32 = -1
 
-        for try await chunk in stream(request) {
-            switch chunk {
-            case let .stdout(line):
-                stdoutLines.append(line)
-            case let .stderr(line):
-                stderrLines.append(line)
-            case let .exited(code):
-                exitCode = code
+        for try await batch in streamBatches(request) {
+            for chunk in batch {
+                switch chunk {
+                case let .stdout(line):
+                    stdoutLines.append(line)
+                case let .stderr(line):
+                    stderrLines.append(line)
+                case let .exited(code):
+                    exitCode = code
+                }
             }
         }
 
@@ -42,6 +49,10 @@ public final class LiveCommandRunner: CommandRunning, Sendable {
     }
 
     public func stream(_ request: CommandRequest) -> AsyncThrowingStream<ProcessStreamChunk, Error> {
+        streamBatches(request).unbatched()
+    }
+
+    func streamBatches(_ request: CommandRequest) -> AsyncThrowingStream<[ProcessStreamChunk], Error> {
         AsyncThrowingStream { continuation in
             let process = Process()
             process.executableURL = URL(fileURLWithPath: request.executablePath)
@@ -152,7 +163,7 @@ public final class LiveCommandRunner: CommandRunning, Sendable {
 
             completionGroup.notify(queue: finishQueue) {
                 if let exitCode = controller.markFinishedAndGetExitCode() {
-                    continuation.yield(.exited(exitCode))
+                    continuation.yield([.exited(exitCode)])
                 }
                 continuation.finish()
             }
@@ -165,49 +176,71 @@ public final class LiveCommandRunner: CommandRunning, Sendable {
         handleBox: FileHandleBox,
         controller: ProcessController,
         isStdErr: Bool,
-        continuation: AsyncThrowingStream<ProcessStreamChunk, Error>.Continuation
+        continuation: AsyncThrowingStream<[ProcessStreamChunk], Error>.Continuation
     ) {
-        var lineBuffer: [UInt8] = []
-        lineBuffer.reserveCapacity(1024)
+        var buffer = [UInt8](repeating: 0, count: readChunkSize)
+        var partial: [UInt8] = []
 
-        func emitLine(_ bytes: [UInt8]) {
-            guard !controller.isCancelled else { return }
-            var trimmed = bytes
-            if trimmed.last == 0x0D { // Strip trailing '\r' from CRLF
-                trimmed.removeLast()
-            }
+        func event(_ bytes: ArraySlice<UInt8>) -> ProcessStreamChunk {
+            let trimmed = bytes.last == 0x0D ? bytes.dropLast() : bytes
             let decoded = String(decoding: trimmed, as: UTF8.self)
-            continuation.yield(isStdErr ? .stderr(decoded) : .stdout(decoded))
+            return isStdErr ? .stderr(decoded) : .stdout(decoded)
         }
 
         while true {
-            guard let chunk = handleBox.readChunk(maxBytes: readChunkSize), !chunk.isEmpty else {
-                break
-            }
+            let count = handleBox.readChunk(into: &buffer)
+            guard count > 0 else { break }
+            guard !controller.isCancelled else { continue }
 
-            for byte in chunk {
-                if byte == 0x0A { // '\n'
-                    emitLine(lineBuffer)
-                    lineBuffer.removeAll(keepingCapacity: true)
+            var batch: [ProcessStreamChunk] = []
+            var start = 0
+            while start < count {
+                let limit = min(count, start + maximumSingleLineBytes - partial.count)
+                let newline = buffer[start..<limit].firstIndex(of: 0x0A)
+                let end = newline ?? limit
+                let segment = buffer[start..<end]
+                if partial.isEmpty, newline != nil {
+                    // 整行直接从读取缓冲区解码，只有跨块的行才复制暂存。
+                    batch.append(event(segment))
                 } else {
-                    lineBuffer.append(byte)
-                    if lineBuffer.count >= maximumSingleLineBytes {
-                        emitLine(lineBuffer)
-                        lineBuffer.removeAll(keepingCapacity: true)
+                    partial.append(contentsOf: segment)
+                    if newline != nil || partial.count == maximumSingleLineBytes {
+                        batch.append(event(partial[...]))
+                        partial.removeAll(keepingCapacity: true)
                     }
                 }
+                start = newline == nil ? end : end + 1
             }
+            // 只合并已到达的数据，不阻塞等下一行（L-017）。
+            if !batch.isEmpty { continuation.yield(batch) }
         }
 
-        // Flush any trailing partial line without a final '\n' before signalling EOF
-        if !lineBuffer.isEmpty {
-            emitLine(lineBuffer)
-            lineBuffer.removeAll(keepingCapacity: false)
+        if !partial.isEmpty, !controller.isCancelled {
+            continuation.yield([event(partial[...])])
         }
     }
 }
 
 // MARK: - Swift 6 Concurrency Helpers
+
+/// 兼容逐行消费的 API，退出、错误和取消都沿用同一条管道。
+extension AsyncThrowingStream where Failure == Error {
+    func unbatched<Line: Sendable>() -> AsyncThrowingStream<Line, Error> where Element == [Line] {
+        AsyncThrowingStream<Line, Error> { continuation in
+            let task = Task {
+                do {
+                    for try await batch in self {
+                        for line in batch { continuation.yield(line) }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { @Sendable _ in task.cancel() }
+        }
+    }
+}
 
 /// 封装单一队列独占读取的 `FileHandle`，隔离非 `Sendable` 类型以通过 Swift 6 严格并发检查。
 private final class FileHandleBox: @unchecked Sendable {
@@ -220,24 +253,15 @@ private final class FileHandleBox: @unchecked Sendable {
     /// 单次 POSIX `read(2)`：管道里**有任何字节就立即返回**，保证日志逐行实时送达（L-017）。
     /// 注意：`FileHandle.read(upToCount:)` 对管道会一直阻塞到凑满 `maxBytes` 或 EOF，
     /// 导致 Wine 日志只能在进程退出时一次性出现，因此严禁在流式读取中使用。
-    /// 返回 `nil` 表示 EOF 或不可恢复的读错误。
-    func readChunk(maxBytes: Int) -> Data? {
-        var buffer = [UInt8](repeating: 0, count: maxBytes)
+    /// 复用每个管道独占的缓冲区，返回 0 表示 EOF 或不可恢复的读错误。
+    func readChunk(into buffer: inout [UInt8]) -> Int {
         let fd = handle.fileDescriptor
         while true {
             let count = buffer.withUnsafeMutableBytes { raw in
-                read(fd, raw.baseAddress, maxBytes)
+                read(fd, raw.baseAddress, raw.count)
             }
-            if count > 0 {
-                return Data(buffer[0..<count])
-            }
-            if count == 0 {
-                return nil
-            }
-            if errno == EINTR {
-                continue
-            }
-            return nil
+            if count >= 0 { return count }
+            if errno != EINTR { return 0 }
         }
     }
 

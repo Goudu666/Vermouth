@@ -121,14 +121,19 @@ public final class WineRunner: WineRunning, Sendable {
     }
 
     public func launch(_ plan: LaunchPlan) -> LaunchSession {
-        let runner = self.commandRunner
-        let stream = AsyncThrowingStream<LogLine, Error> { continuation in
-            let task = Task {
-                var logHandle = Self.prepareLogFile(at: plan.logFilePath, plan: plan)
-                defer {
-                    try? logHandle?.close()
-                }
+        LaunchSession(
+            plan: plan,
+            logFilePath: plan.logFilePath,
+            stream: launchBatches(plan).unbatched()
+        )
+    }
 
+    /// 同一次管道读取的完整行合并写盘，随后立即送达。进程退出事件在双管道 EOF 后单独交付。
+    public func launchBatches(_ plan: LaunchPlan) -> AsyncThrowingStream<[LogLine], Error> {
+        let runner = self.commandRunner
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                let logHandle = Self.prepareLogFile(at: plan.logFilePath, plan: plan)
                 let request = CommandRequest(
                     executablePath: plan.executablePath,
                     arguments: plan.arguments,
@@ -137,68 +142,53 @@ public final class WineRunner: WineRunning, Sendable {
                     workingDirectory: plan.workingDirectory
                 )
 
-                do {
-                    for try await chunk in runner.stream(request) {
-                        let timestamp = VermouthJSON.currentTimestamp()
+                var buffer = Data()
+                func publish(_ batch: [ProcessStreamChunk]) {
+                    let timestamp = VermouthJSON.currentTimestamp()
+                    let lines = batch.map { chunk -> LogLine in
                         switch chunk {
                         case let .stdout(text):
-                            Self.appendLogLine(handle: logHandle, streamLabel: "stdout", text: text)
-                            continuation.yield(
-                                LogLine(
-                                    timestamp: timestamp,
-                                    stream: .stdout,
-                                    text: text
-                                )
-                            )
-
+                            return LogLine(timestamp: timestamp, stream: .stdout, text: text)
                         case let .stderr(text):
-                            Self.appendLogLine(handle: logHandle, streamLabel: "stderr", text: text)
-                            continuation.yield(
-                                LogLine(
-                                    timestamp: timestamp,
-                                    stream: .stderr,
-                                    text: text
-                                )
-                            )
-
+                            return LogLine(timestamp: timestamp, stream: .stderr, text: text)
                         case let .exited(code):
-                            let message = "Process exited with code \(code)"
-                            Self.appendLogLine(handle: logHandle, streamLabel: "system", text: message)
-                            continuation.yield(
-                                LogLine(
-                                    timestamp: timestamp,
-                                    stream: .system,
-                                    text: message,
-                                    exitCode: code
-                                )
+                            return LogLine(
+                                timestamp: timestamp,
+                                stream: .system,
+                                text: "Process exited with code \(code)",
+                                exitCode: code
                             )
                         }
                     }
-                    try? logHandle?.close()
-                    logHandle = nil
-                    continuation.finish()
-                } catch {
-                    Self.appendLogLine(
-                        handle: logHandle,
-                        streamLabel: "error",
-                        text: error.localizedDescription
-                    )
-                    try? logHandle?.close()
-                    logHandle = nil
-                    continuation.finish(throwing: error)
+                    if let logHandle {
+                        buffer.removeAll(keepingCapacity: true)
+                        for line in lines {
+                            buffer.append(contentsOf: "[\(line.stream.rawValue)] ".utf8)
+                            buffer.append(contentsOf: line.text.utf8)
+                            buffer.append(0x0A)
+                        }
+                        try? logHandle.write(contentsOf: buffer)
+                    }
+                    continuation.yield(lines)
                 }
-            }
 
-            continuation.onTermination = { @Sendable _ in
-                task.cancel()
+                let failure: Error?
+                do {
+                    if let batched = runner as? any BatchedCommandRunning {
+                        for try await batch in batched.streamBatches(request) { publish(batch) }
+                    } else {
+                        for try await chunk in runner.stream(request) { publish([chunk]) }
+                    }
+                    failure = nil
+                } catch {
+                    try? logHandle?.write(contentsOf: Data("[error] \(error.localizedDescription)\n".utf8))
+                    failure = error
+                }
+                try? logHandle?.close()
+                continuation.finish(throwing: failure)
             }
+            continuation.onTermination = { @Sendable _ in task.cancel() }
         }
-
-        return LaunchSession(
-            plan: plan,
-            logFilePath: plan.logFilePath,
-            stream: stream
-        )
     }
 
     public func killWineServer(for bottle: Bottle, engine: WineEngine, force: Bool = false) async throws {
@@ -285,12 +275,6 @@ public final class WineRunner: WineRunning, Sendable {
         }
         _ = try? handle.seekToEnd()
         return handle
-    }
-
-    private static func appendLogLine(handle: FileHandle?, streamLabel: String, text: String) {
-        guard let handle else { return }
-        let line = "[\(streamLabel)] \(text)\n"
-        try? handle.write(contentsOf: Data(line.utf8))
     }
 
     private static func formatISO8601(_ date: Date) -> String {

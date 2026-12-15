@@ -47,7 +47,7 @@ public struct WineLogClassification: Equatable, Sendable {
 /// - `[mvk-error] ...` / `[mvk-warn] ...`（MoltenVK）、`err:` / `warn:` 开头的 DXVK / DXMT 行
 /// - `wine: Unhandled page fault ...` / `Unhandled exception` 等致命信息
 public enum WineLogClassifier: Sendable {
-    private static let levelTokens: [String: WineLogLevel] = [
+    private static let levelTokens: [Substring: WineLogLevel] = [
         "err": .error,
         "warn": .warning,
         "fixme": .fixme,
@@ -81,30 +81,35 @@ public enum WineLogClassifier: Sendable {
 
     /// 解析 `[timestamp:][pid:]level:channel:message`。
     private static func parseWineDebugLine(_ line: String) -> WineLogClassification? {
-        var parts = line.split(separator: ":", maxSplits: 4, omittingEmptySubsequences: false).map(String.init)
-        // 去掉可选的 `+timestamp`（形如 1234.567）与线程号（十六进制，通常 4 位）
-        if let first = parts.first, isTimestamp(first), parts.count > 1 {
-            parts.removeFirst()
+        // 只读前缀字段，正文可能包含大量冒号（盘符、地址等），直接保留剩余切片。
+        var remaining = line[...]
+        func nextField() -> Substring? {
+            guard let end = remaining.firstIndex(of: ":") else { return nil }
+            let field = remaining[..<end]
+            remaining = remaining[remaining.index(after: end)...]
+            return field
         }
-        if let first = parts.first, isThreadID(first), parts.count > 1 {
-            parts.removeFirst()
+        guard var token = nextField() else { return nil }
+        if isTimestamp(token) {
+            guard let next = nextField() else { return nil }
+            token = next
         }
-        guard parts.count >= 3, let level = levelTokens[parts[0]] else {
+        if isThreadID(token) {
+            guard let next = nextField() else { return nil }
+            token = next
+        }
+        guard let level = levelTokens[token], let channel = nextField(),
+              !channel.isEmpty, channel.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }) else {
             return nil
         }
-        let channel = parts[1]
-        guard !channel.isEmpty, channel.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }) else {
-            return nil
-        }
-        let message = parts.dropFirst(2).joined(separator: ":")
-        return WineLogClassification(level: level, channel: channel, message: message)
+        return WineLogClassification(level: level, channel: String(channel), message: String(remaining))
     }
 
-    private static func isTimestamp(_ token: String) -> Bool {
+    private static func isTimestamp(_ token: Substring) -> Bool {
         token.contains(".") && token.allSatisfy { $0.isNumber || $0 == "." }
     }
 
-    private static func isThreadID(_ token: String) -> Bool {
-        token.count >= 3 && token.count <= 8 && token.allSatisfy(\.isHexDigit)
+    private static func isThreadID(_ token: Substring) -> Bool {
+        (3...8).contains(token.count) && token.allSatisfy(\.isHexDigit)
     }
 }
