@@ -32,10 +32,6 @@ struct ConsoleLogView: View {
         }
     }
 
-    private func level(of line: LogLine) -> WineLogLevel {
-        line.stream == .system ? .info : WineLogClassifier.classify(line.text).level
-    }
-
     private enum StreamFilter: String, CaseIterable, Identifiable {
         case all = "全部"
         case stderr = "stderr"
@@ -49,9 +45,10 @@ struct ConsoleLogView: View {
         bottle.config.wineDebugChannels.localizedCaseInsensitiveContains("+loaddll")
     }
 
-    private var filteredLines: [LogLine] {
+    private var filteredLines: [ConsoleEntry] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        return viewModel.liveLogLines.filter { line in
+        return viewModel.liveLogLines.filter { entry in
+            let line = entry.line
             switch selectedStreamFilter {
             case .all:
                 break
@@ -62,7 +59,7 @@ struct ConsoleLogView: View {
             case .system:
                 if line.stream != .system { return false }
             }
-            if line.stream != .system && !levelFilter.accepts(level(of: line)) {
+            if line.stream != .system && !levelFilter.accepts(entry.classification.level) {
                 return false
             }
             if query.isEmpty {
@@ -73,8 +70,9 @@ struct ConsoleLogView: View {
     }
 
     var body: some View {
+        let lines = filteredLines
         VStack(spacing: 0) {
-            consoleToolbar
+            consoleToolbar(lines)
             Divider()
 
             if !viewModel.diagnosticFindings.isEmpty {
@@ -97,8 +95,10 @@ struct ConsoleLogView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if lines.isEmpty {
+                ContentUnavailableView("当前筛选没有匹配的日志", systemImage: "line.3.horizontal.decrease.circle")
             } else {
-                logStreamList
+                logStreamList(lines)
             }
         }
         .onAppear {
@@ -111,7 +111,7 @@ struct ConsoleLogView: View {
 
     // MARK: - Toolbar
 
-    private var consoleToolbar: some View {
+    private func consoleToolbar(_ lines: [ConsoleEntry]) -> some View {
         VStack(spacing: 8) {
             HStack(spacing: 10) {
                 if viewModel.isRunningProcess {
@@ -168,7 +168,7 @@ struct ConsoleLogView: View {
                     }
                 } label: {
                     Label(
-                        isLoadDllEnabled ? "调试: +loaddll" : "调试: \(bottle.config.wineDebugChannels)",
+                        isLoadDllEnabled ? "DLL 追踪" : "调试通道",
                         systemImage: "slider.horizontal.below.rectangle"
                     )
                 }
@@ -194,46 +194,20 @@ struct ConsoleLogView: View {
                     .padding(12)
                 }
 
-                Picker("通道", selection: $selectedStreamFilter) {
-                    ForEach(StreamFilter.allCases) { item in
-                        Text(item.rawValue).tag(item)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 210)
-                .labelsHidden()
-
-                Picker("级别", selection: $levelFilter) {
-                    ForEach(LevelFilter.allCases) { item in
-                        Text(item.rawValue).tag(item)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 150)
-                .help("按 Wine 日志级别筛选")
-
                 levelCounters
-
-                TextField("过滤日志关键字…", text: $searchText)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(minWidth: 140, maxWidth: 220)
-
                 Spacer()
 
-                Toggle("自动滚动", isOn: $autoScroll)
-                    .toggleStyle(.checkbox)
-                    .font(.caption)
-
                 Button {
-                    let joined = filteredLines.map { line in
-                        "[\(VermouthFormatters.formatConsoleTime(line.timestamp))] [\(line.stream.rawValue)] \(line.text)"
+                    let joined = lines.map { entry in
+                        let line = entry.line
+                        return "[\(VermouthFormatters.formatConsoleTime(line.timestamp))] [\(line.stream.rawValue)] \(line.text)"
                     }.joined(separator: "\n")
                     viewModel.copyToClipboard(joined, label: "运行日志")
                 } label: {
                     Label("复制", systemImage: "doc.on.doc")
                 }
                 .controlSize(.small)
-                .disabled(filteredLines.isEmpty)
+                .disabled(lines.isEmpty)
 
                 Button {
                     viewModel.openBottleLogsDirectory(for: bottle)
@@ -269,6 +243,33 @@ struct ConsoleLogView: View {
                     }
                     .controlSize(.small)
                 }
+            }
+            HStack(spacing: 10) {
+                Picker("通道", selection: $selectedStreamFilter) {
+                    ForEach(StreamFilter.allCases) { item in
+                        Text(item.rawValue).tag(item)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 210)
+                .labelsHidden()
+
+                Picker("级别", selection: $levelFilter) {
+                    ForEach(LevelFilter.allCases) { item in
+                        Text(item.rawValue).tag(item)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 150)
+                .help("按 Wine 日志级别筛选")
+
+                TextField("过滤日志关键字…", text: $searchText)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(minWidth: 100, maxWidth: .infinity)
+
+                Toggle("自动滚动", isOn: $autoScroll)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
             }
         }
         .padding(.horizontal, 14)
@@ -306,11 +307,11 @@ struct ConsoleLogView: View {
 
     // MARK: - Streaming Monospaced Log View
 
-    private var logStreamList: some View {
+    private func logStreamList(_ lines: [ConsoleEntry]) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 3) {
-                    ForEach(filteredLines) { line in
+                    ForEach(lines) { line in
                         logLineRow(line)
                             .id(line.id)
                     }
@@ -319,7 +320,7 @@ struct ConsoleLogView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .background(Color(nsColor: .textBackgroundColor))
-            .onChange(of: viewModel.liveLogLines.last?.id) { _, lastID in
+            .onChange(of: lines.last?.id, initial: true) { _, lastID in
                 guard autoScroll, let lastID else { return }
                 proxy.scrollTo(lastID, anchor: .bottom)
             }
@@ -329,8 +330,7 @@ struct ConsoleLogView: View {
     @ViewBuilder
     private var levelCounters: some View {
         let counts = viewModel.liveLogLines.reduce(into: (errors: 0, warnings: 0)) { partial, line in
-            guard line.stream != .system else { return }
-            switch WineLogClassifier.classify(line.text).level {
+            switch line.classification.level {
             case .error: partial.errors += 1
             case .warning: partial.warnings += 1
             default: break
@@ -346,10 +346,9 @@ struct ConsoleLogView: View {
         }
     }
 
-    private func logLineRow(_ line: LogLine) -> some View {
-        let classification = line.stream == .system
-            ? WineLogClassification(level: .info, channel: nil, message: line.text)
-            : WineLogClassifier.classify(line.text)
+    private func logLineRow(_ entry: ConsoleEntry) -> some View {
+        let line = entry.line
+        let classification = entry.classification
         let level = classification.level
 
         let (badgeLabel, badgeTint): (String, Color) = {

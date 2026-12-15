@@ -11,13 +11,76 @@ struct LibraryItem: Identifiable, Sendable {
     let app: AppEntry
     let bottleID: UUID
     let bottleName: String
+    fileprivate let searchText: String
+    fileprivate(set) var showsBottleName = false
 
-    var id: UUID { app.id }
+    var id: LibraryItemRef { LibraryItemRef(bottleID: bottleID, appID: app.id) }
+    var displayName: String { showsBottleName ? "\(app.name) · \(bottleName)" : app.name }
 }
 
-/// 只用来驱动 `sheet(item:)` 的程序 ID 包装。
-struct LibraryItemRef: Identifiable, Equatable, Sendable {
-    let id: UUID
+/// 克隆环境会保留其中的程序 ID，卡片、详情和运行状态都需要同时匹配环境。
+struct LibraryItemRef: Identifiable, Hashable, Sendable {
+    let bottleID: UUID
+    let appID: UUID
+    var id: Self { self }
+}
+
+/// 跟随磁盘中的容器数据更新。搜索和卡片状态变化时共用已排序的列表。
+struct LibraryIndex: Sendable {
+    let items: [LibraryItem]
+    let mostRecent: LibraryItem?
+    private let positions: [LibraryItemRef: Int]
+
+    init(bottles: [Bottle]) {
+        var items: [LibraryItem] = []
+        var firstByName: [String: Int] = [:]
+        for bottle in bottles {
+            for app in bottle.apps where app.isPinned {
+                let name = Self.normalized(app.name)
+                let path = app.executablePath
+                let start = path.lastIndex { $0 == "/" || $0 == "\\" }.map { path.index(after: $0) } ?? path.startIndex
+                var item = LibraryItem(
+                    app: app,
+                    bottleID: bottle.id,
+                    bottleName: bottle.name,
+                    searchText: name + "\n" + Self.normalized(String(path[start...]))
+                )
+                if let first = firstByName[name] {
+                    items[first].showsBottleName = true
+                    item.showsBottleName = true
+                } else {
+                    firstByName[name] = items.count
+                }
+                items.append(item)
+            }
+        }
+        items.sort { $0.app.name.localizedStandardCompare($1.app.name) == .orderedAscending }
+        var positions: [LibraryItemRef: Int] = [:]
+        var recent: LibraryItem?
+        for (offset, item) in items.enumerated() {
+            positions[item.id] = offset
+            if let date = item.app.lastLaunchedAt, date > (recent?.app.lastLaunchedAt ?? .distantPast) {
+                recent = item
+            }
+        }
+        self.items = items
+        self.positions = positions
+        self.mostRecent = recent
+    }
+
+    subscript(id: LibraryItemRef) -> LibraryItem? {
+        positions[id].map { items[$0] }
+    }
+
+    func matching(_ text: String) -> [LibraryItem] {
+        guard !text.isEmpty else { return items }
+        let query = Self.normalized(text)
+        return items.filter { $0.searchText.contains(query) }
+    }
+
+    private static func normalized(_ text: String) -> String {
+        text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
+    }
 }
 
 /// 当前是否有程序在准备或运行（同一时间只运行一个会话）。
@@ -78,17 +141,9 @@ extension AppViewModel {
         UserDefaults.standard.bool(forKey: Self.advancedModeDefaultsKey)
     }
 
-    /// 所有容器里固定的程序，按名称排序（不按最近运行排序，免得卡片位置跳来跳去）。
-    var libraryItems: [LibraryItem] {
-        bottles
-            .flatMap { bottle in
-                bottle.apps.filter(\.isPinned).map { LibraryItem(app: $0, bottleID: bottle.id, bottleName: bottle.name) }
-            }
-            .sorted { $0.app.name.localizedStandardCompare($1.app.name) == .orderedAscending }
-    }
-
-    func libraryItem(id: UUID) -> LibraryItem? {
-        libraryItems.first { $0.id == id }
+    var activeLibraryItemID: LibraryItemRef? {
+        guard let bottleID = activeBottleID, let appID = launchActivity.appID else { return nil }
+        return LibraryItemRef(bottleID: bottleID, appID: appID)
     }
 
     func bottle(id: UUID) -> Bottle? {
@@ -107,10 +162,6 @@ extension AppViewModel {
     var isEnvironmentReady: Bool {
         guard let preflightReport else { return true }
         return EnvironmentSetupPlanner.isReady(preflightReport)
-    }
-
-    func isRunning(_ item: LibraryItem) -> Bool {
-        launchActivity.appID == item.id
     }
 
     // MARK: Default Environment
@@ -223,16 +274,22 @@ extension AppViewModel {
     }
 
     private func installProgram(at url: URL, displayName: String, in bottle: Bottle) async {
-        let before = (try? executableScanner.scan(prefixPath: bottle.prefixPath)) ?? []
+        guard !isRunningProcess else {
+            showBanner("请先退出正在运行的程序，再安装。")
+            return
+        }
+        let before = await Task.detached(priority: .userInitiated) { [executableScanner] in
+            try? executableScanner.scan(prefixPath: bottle.prefixPath)
+        }.value
         let bottleID = bottle.id
         selectedBottleID = bottleID
         await executeLaunchTarget(
             .installer(path: url.path),
             in: bottle,
-            rescanAfterExit: true,
+            rescanAfterExit: false,
             activityName: "安装 \(displayName)",
             onExit: { [weak self] outcome in
-                guard let self else { return }
+                guard let self, let before else { return }
                 await self.adoptNewlyInstalledPrograms(before: before, bottleID: bottleID, outcome: outcome)
             }
         )
@@ -244,10 +301,17 @@ extension AppViewModel {
         bottleID: UUID,
         outcome: LaunchOutcome
     ) async {
-        guard var bottle = try? bottleStore.loadBottle(id: bottleID) else { return }
-        let after = (try? executableScanner.scan(prefixPath: bottle.prefixPath)) ?? []
-        let adoptable = InstalledProgramAdopter.programsToAdopt(before: before, after: after).filter { exec in
-            !bottle.apps.contains { Self.canonicalExecutableKey($0.executablePath, prefixPath: bottle.prefixPath) == Self.canonicalExecutableKey(exec.executablePath, prefixPath: bottle.prefixPath) }
+        guard let initial = bottle(id: bottleID) else { return }
+        let snapshot = await Task.detached(priority: .utility) { [executableScanner] in
+            try? ProgramDiscovery(scanner: executableScanner, bottle: initial)
+        }.value
+        guard let snapshot, var bottle = try? bottleStore.loadBottle(id: bottleID),
+              bottle.prefixPath == snapshot.prefixPath else { return }
+        acceptInstalledPrograms(snapshot, in: bottle)
+        let existing = Set(bottle.apps.map { Self.canonicalExecutableKey($0.executablePath, prefixPath: bottle.prefixPath) })
+        let adoptable = InstalledProgramAdopter.programsToAdopt(before: before, after: snapshot.index.executables).filter { exec in
+            guard let path = snapshot.index.canonicalPaths[exec.id] else { return false }
+            return !existing.contains(path)
         }
 
         guard !adoptable.isEmpty else {
@@ -282,8 +346,8 @@ extension AppViewModel {
     func openInstalledProgramsBrowser() async {
         guard let bottle = await ensureDefaultBottle() else { return }
         selectedBottleID = bottle.id
-        await scanExecutables(for: bottle, silentIfUninitialized: true)
         isShowingInstalledProgramsSheet = true
+        await scanExecutables(for: bottle, silentIfUninitialized: false)
     }
 
     // MARK: Launching
@@ -295,6 +359,7 @@ extension AppViewModel {
             return
         }
         guard !launchActivity.isActive else { return }
+        await preflightTask?.value
         guard resolvedEngine(for: bottle) != nil else {
             isShowingSetupSheet = true
             return
@@ -306,7 +371,7 @@ extension AppViewModel {
 
     /// 普通模式的「停止」：结束会话并静默关掉该环境里残留的 Windows 进程。
     func stopProgram(in bottleID: UUID?) async {
-        stopActiveProcess()
+        if activeBottleID == bottleID { stopActiveProcess() }
         guard let bottleID, let bottle = bottle(id: bottleID), let engine = resolvedEngine(for: bottle) else { return }
         try? await wineRunner.killWineServer(for: bottle, engine: engine, force: false)
     }

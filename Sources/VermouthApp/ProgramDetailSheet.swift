@@ -9,7 +9,7 @@ import VermouthCore
 /// 转译链路、启动命令和实时日志都折叠在「技术详情」里，需要时再展开。
 struct ProgramDetailSheet: View {
     @Bindable var viewModel: AppViewModel
-    let itemID: UUID
+    let itemID: LibraryItemRef
 
     @AppStorage(AppViewModel.advancedModeDefaultsKey) private var isAdvancedMode = false
     @Environment(\.dismiss) private var dismiss
@@ -19,7 +19,7 @@ struct ProgramDetailSheet: View {
     @State private var isShowingTechnicalDetails = false
     @State private var isShowingRuntimeInstaller = false
 
-    private var item: LibraryItem? { viewModel.libraryItem(id: itemID) }
+    private var item: LibraryItem? { viewModel.libraryIndex[itemID] }
 
     var body: some View {
         Group {
@@ -47,7 +47,9 @@ struct ProgramDetailSheet: View {
                         EnvironmentSetupPanel(viewModel: viewModel, style: .card)
                     }
 
-                    if let report = viewModel.lastLaunchReport, report.appID == item.id {
+                    if let report = viewModel.lastLaunchReport,
+                       report.bottleID == item.bottleID, report.appID == item.app.id
+                    {
                         ProblemAssistantSection(
                             viewModel: viewModel,
                             report: report,
@@ -73,7 +75,7 @@ struct ProgramDetailSheet: View {
 
     private func hero(item: LibraryItem, bottle: Bottle) -> some View {
         let hue = VermouthTheme.stableHue(for: item.app.name)
-        let isThis = viewModel.launchActivity.appID == item.id
+        let isThis = viewModel.activeLibraryItemID == item.id
         return HStack(alignment: .center, spacing: 20) {
             ProgramIconView(
                 hostPath: viewModel.hostPath(for: item),
@@ -91,7 +93,7 @@ struct ProgramDetailSheet: View {
                         .onSubmit { commitName(item) }
                 } else {
                     HStack(spacing: 8) {
-                        Text(item.app.name)
+                        Text(item.displayName)
                             .font(.title.weight(.bold))
                             .foregroundStyle(.white)
                             .lineLimit(2)
@@ -159,10 +161,10 @@ struct ProgramDetailSheet: View {
     }
 
     private func lastRunText(_ item: LibraryItem) -> String {
-        if case let .preparing(appID, message) = viewModel.launchActivity, appID == item.id {
+        if case let .preparing(_, message) = viewModel.launchActivity, viewModel.activeLibraryItemID == item.id {
             return message
         }
-        if case let .running(appID, _) = viewModel.launchActivity, appID == item.id {
+        if case .running = viewModel.launchActivity, viewModel.activeLibraryItemID == item.id {
             return "正在运行"
         }
         if let last = item.app.lastLaunchedAt {
@@ -205,6 +207,7 @@ struct ProgramDetailSheet: View {
                 ) {
                     Task { await viewModel.stopProgram(in: bottle.id) }
                 }
+                .disabled(viewModel.launchActivity.isActive && viewModel.activeLibraryItemID != item.id)
                 toolButton(
                     title: "Windows 设置",
                     detail: "分辨率、声音等系统选项",
@@ -331,6 +334,7 @@ struct ProgramDetailSheet: View {
             } label: {
                 Label("从程序库移除", systemImage: "minus.circle")
             }
+            .disabled(viewModel.activeLibraryItemID == item.id)
             Spacer()
             Button("完成") {
                 if isEditingName { commitName(item) }

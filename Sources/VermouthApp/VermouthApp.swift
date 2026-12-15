@@ -88,6 +88,9 @@ struct RootView: View {
         .task {
             await viewModel.bootstrap()
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            viewModel.reloadPersistentStateFromDisk()
+        }
         .sheet(isPresented: $viewModel.isShowingSetupSheet) {
             EnvironmentSetupSheet(viewModel: viewModel)
         }
@@ -178,17 +181,8 @@ struct MainWorkspaceView: View {
                 .help("管理 Wine 引擎与 DXMT / DXVK-macOS 版本库")
             }
         }
-        .task {
-            // 从程序库切进来时补一次当前容器的扫描与快照加载
+        .task(id: viewModel.selectedBottleID) {
             await viewModel.handleSelectedBottleChanged()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            viewModel.reloadPersistentStateFromDisk()
-        }
-        .onChange(of: viewModel.selectedBottleID) { _, _ in
-            Task {
-                await viewModel.handleSelectedBottleChanged()
-            }
         }
         .sheet(item: $bottleToRename) { bottle in
             BottleNamePromptSheet(

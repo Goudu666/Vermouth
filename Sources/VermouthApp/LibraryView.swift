@@ -15,13 +15,7 @@ struct LibraryView: View {
     @State private var detailRef: LibraryItemRef?
     @State private var problemReportForSheet: LaunchReport?
 
-    private let columns = [GridItem(.adaptive(minimum: 168, maximum: 210), spacing: 22)]
-
-    private var visibleItems: [LibraryItem] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return viewModel.libraryItems }
-        return viewModel.libraryItems.filter { $0.app.name.localizedCaseInsensitiveContains(query) }
-    }
+    private let columns = [GridItem(.adaptive(minimum: 168, maximum: 210), spacing: 22, alignment: .top)]
 
     var body: some View {
         NavigationStack {
@@ -30,10 +24,20 @@ struct LibraryView: View {
     }
 
     private var libraryContent: some View {
-        ZStack(alignment: .bottom) {
+        let index = viewModel.libraryIndex
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let visibleItems = index.matching(query)
+        let uniqueMatch = !query.isEmpty && visibleItems.count == 1 ? visibleItems.first : nil
+        let activeID = viewModel.activeLibraryItemID
+        let launchEnabled = canLaunch
+        return ZStack(alignment: .bottom) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
-                    header
+                    header(
+                        total: index.items.count,
+                        matches: query.isEmpty ? nil : visibleItems.count,
+                        shortcut: query.isEmpty ? index.mostRecent : uniqueMatch
+                    )
 
                     if !viewModel.isEnvironmentReady {
                         EnvironmentSetupPanel(viewModel: viewModel, style: .card)
@@ -43,7 +47,7 @@ struct LibraryView: View {
                         problemBanner(report)
                     }
 
-                    if viewModel.libraryItems.isEmpty {
+                    if index.items.isEmpty {
                         emptyLibrary
                     } else if visibleItems.isEmpty {
                         ContentUnavailableView.search(text: searchText)
@@ -56,9 +60,11 @@ struct LibraryView: View {
                                     hostPath: viewModel.hostPath(for: item),
                                     cache: viewModel.iconCache,
                                     activity: viewModel.launchActivity,
+                                    isThisActive: activeID == item.id,
+                                    canLaunch: launchEnabled,
                                     onLaunch: { Task { await viewModel.quickLaunch(item) } },
                                     onStop: { Task { await viewModel.stopProgram(in: item.bottleID) } },
-                                    onOpenDetail: { detailRef = LibraryItemRef(id: item.id) }
+                                    onOpenDetail: { detailRef = item.id }
                                 ) {
                                     cardMenu(for: item)
                                 }
@@ -72,7 +78,7 @@ struct LibraryView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            ActivityToast(viewModel: viewModel)
+            ActivityToast(viewModel: viewModel) { detailRef = $0 }
                 .padding(.bottom, 18)
         }
         .background(libraryBackground)
@@ -88,15 +94,13 @@ struct LibraryView: View {
                 isDropTargeted = targeted
             }
         }
-        .searchable(text: $searchText, placement: .toolbar, prompt: "搜索程序")
+        .searchable(text: $searchText, placement: .toolbar, prompt: "搜索程序名或文件名")
+        .onSubmit(of: .search) {
+            guard let uniqueMatch, canLaunch else { return }
+            Task { await viewModel.quickLaunch(uniqueMatch) }
+        }
         .toolbar { toolbarContent }
         .navigationTitle("Vermouth")
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            // 用户从「终端」装完环境回来时自动刷新
-            if !viewModel.isEnvironmentReady {
-                Task { await viewModel.refreshPreflight() }
-            }
-        }
         .confirmationDialog(
             pendingTitle,
             isPresented: Binding(
@@ -114,7 +118,7 @@ struct LibraryView: View {
             )
         }
         .sheet(item: $detailRef) { ref in
-            ProgramDetailSheet(viewModel: viewModel, itemID: ref.id)
+            ProgramDetailSheet(viewModel: viewModel, itemID: ref)
         }
         .sheet(item: $problemReportForSheet) { report in
             ProblemAssistantSheet(viewModel: viewModel, report: report)
@@ -126,17 +130,41 @@ struct LibraryView: View {
 
     // MARK: Header
 
-    private var header: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
+    private var canLaunch: Bool {
+        !viewModel.launchActivity.isActive && !viewModel.isBusyWithBottleOperation && viewModel.isEnvironmentReady
+    }
+
+    private func header(total: Int, matches: Int?, shortcut: LibraryItem?) -> some View {
+        HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("程序库")
                     .font(.system(size: 30, weight: .bold, design: .rounded))
-                Text(subtitle)
+                Text(subtitle(total: total, matches: matches))
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            if !viewModel.libraryItems.isEmpty {
+            if let shortcut, canLaunch {
+                Button {
+                    Task { await viewModel.quickLaunch(shortcut) }
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "play.fill")
+                        Text(matches == nil ? "再次启动 \(shortcut.displayName)" : "启动 \(shortcut.displayName)")
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if matches != nil {
+                            Image(systemName: "return")
+                        }
+                    }
+                    .frame(maxWidth: 280)
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(VermouthTheme.burgundy)
+                .controlSize(.large)
+                .help(shortcut.displayName)
+            } else if total > 0 && !viewModel.launchActivity.isActive {
                 Button {
                     viewModel.promptForProgramFile()
                 } label: {
@@ -149,12 +177,14 @@ struct LibraryView: View {
         }
     }
 
-    private var subtitle: String {
-        let count = viewModel.libraryItems.count
-        if count == 0 {
+    private func subtitle(total: Int, matches: Int?) -> String {
+        if total == 0 {
             return "把 Windows 游戏和软件，倒进你的 Mac。"
         }
-        return "\(count) 个程序 · 双击启动，把 .exe 拖进窗口即可添加"
+        if let matches {
+            return "找到 \(matches) 个匹配项，共 \(total) 个程序"
+        }
+        return "\(total) 个程序 · 双击启动，拖入 .exe 或 .msi 添加"
     }
 
     private var libraryBackground: some View {
@@ -251,8 +281,10 @@ struct LibraryView: View {
             Spacer()
 
             Button("查看并修复") {
-                if let appID = report.appID, viewModel.libraryItem(id: appID) != nil {
-                    detailRef = LibraryItemRef(id: appID)
+                if let appID = report.appID,
+                   let item = viewModel.libraryIndex[LibraryItemRef(bottleID: report.bottleID, appID: appID)]
+                {
+                    detailRef = item.id
                 } else {
                     problemReportForSheet = report
                 }
@@ -312,8 +344,9 @@ struct LibraryView: View {
         } label: {
             Label("启动", systemImage: "play.fill")
         }
+        .disabled(!canLaunch)
         Button {
-            detailRef = LibraryItemRef(id: item.id)
+            detailRef = item.id
         } label: {
             Label("详情与问题修复…", systemImage: "info.circle")
         }
@@ -329,6 +362,7 @@ struct LibraryView: View {
         } label: {
             Label("从程序库移除", systemImage: "minus.circle")
         }
+        .disabled(viewModel.activeLibraryItemID == item.id)
     }
 
     // MARK: Toolbar
@@ -394,6 +428,8 @@ struct LibraryCard<MenuContent: View>: View {
     let hostPath: String
     let cache: ProgramIconCache
     let activity: LaunchActivity
+    let isThisActive: Bool
+    let canLaunch: Bool
     let onLaunch: () -> Void
     let onStop: () -> Void
     let onOpenDetail: () -> Void
@@ -401,7 +437,6 @@ struct LibraryCard<MenuContent: View>: View {
 
     @State private var isHovering = false
 
-    private var isThisActive: Bool { activity.appID == item.id }
     private var isPreparing: Bool {
         if case .preparing = activity, isThisActive { return true }
         return false
@@ -419,6 +454,12 @@ struct LibraryCard<MenuContent: View>: View {
                     .font(.headline)
                     .lineLimit(2)
                     .multilineTextAlignment(.center)
+                if item.showsBottleName {
+                    Text(item.bottleName)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
                 statusLine
             }
             .frame(maxWidth: .infinity)
@@ -426,7 +467,7 @@ struct LibraryCard<MenuContent: View>: View {
         .padding(.bottom, 4)
         .contentShape(Rectangle())
         .onTapGesture(count: 2) {
-            if !activity.isActive { onLaunch() }
+            if canLaunch { onLaunch() }
         }
         .onTapGesture {
             onOpenDetail()
@@ -437,7 +478,7 @@ struct LibraryCard<MenuContent: View>: View {
                 isHovering = hovering
             }
         }
-        .help("双击启动 · 单击查看详情")
+        .help(canLaunch ? "双击启动 · 单击查看详情" : "单击查看详情")
     }
 
     private var cover: some View {
@@ -461,7 +502,7 @@ struct LibraryCard<MenuContent: View>: View {
 
             ProgramIconView(hostPath: hostPath, name: item.app.name, cache: cache, size: 76)
                 .scaleEffect(isHovering ? 1.07 : 1)
-                .opacity(isHovering && !isThisActive ? 0.55 : 1)
+                .opacity(isHovering && canLaunch ? 0.55 : 1)
 
             if isPreparing {
                 ProgressView()
@@ -471,7 +512,7 @@ struct LibraryCard<MenuContent: View>: View {
                     .background(.ultraThinMaterial, in: Circle())
             } else if isRunning {
                 runningOverlay
-            } else if isHovering && !activity.isActive {
+            } else if isHovering && canLaunch {
                 Button(action: onLaunch) {
                     Image(systemName: "play.fill")
                         .font(.system(size: 24, weight: .bold))
@@ -554,6 +595,7 @@ private struct RunningDotLabelStyle: LabelStyle {
 /// 底部浮动提示：正在准备 / 正在运行 / 操作结果。替代原来的技术状态栏。
 struct ActivityToast: View {
     @Bindable var viewModel: AppViewModel
+    let onShowProgram: (LibraryItemRef) -> Void
 
     var body: some View {
         Group {
@@ -564,9 +606,16 @@ struct ActivityToast: View {
             } else if let banner = viewModel.statusBannerMessage {
                 toast(icon: "checkmark.circle.fill", text: banner, showsSpinner: false)
                     .onTapGesture { viewModel.statusBannerMessage = nil }
-            } else if case let .running(appID, name) = viewModel.launchActivity, appID == nil {
-                // 安装程序、运行库等没有卡片的任务
-                toast(icon: "hourglass", text: "正在\(name.hasPrefix("安装") ? "" : "运行")\(name)…", showsSpinner: true)
+            } else if case let .running(_, name) = viewModel.launchActivity {
+                if let id = viewModel.activeLibraryItemID, let item = viewModel.libraryIndex[id] {
+                    Button { onShowProgram(id) } label: {
+                        toast(icon: "play.circle.fill", text: "\(item.displayName) 正在运行 · 查看详情", showsSpinner: false)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    // 安装程序、运行库等没有卡片的任务
+                    toast(icon: "hourglass", text: "正在\(name.hasPrefix("安装") ? "" : "运行")\(name)…", showsSpinner: true)
+                }
             }
         }
         .animation(.spring(duration: 0.3), value: viewModel.statusBannerMessage)

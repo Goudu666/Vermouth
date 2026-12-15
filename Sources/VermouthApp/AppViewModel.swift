@@ -95,7 +95,6 @@ private final class DownloadProgressGate: @unchecked Sendable {
 @MainActor
 final class AppViewModel {
     private static let maxBufferedLogLines = 2000
-    private static let logTrimHysteresis = 250
 
     // MARK: - Core Services
 
@@ -117,7 +116,8 @@ final class AppViewModel {
     // MARK: - Modal & Sheet Presentation State
 
     var preflightReport: PreflightReport?
-    var isPerformingPreflight: Bool = false
+    var preflightTask: Task<Void, Never>?
+    var isPerformingPreflight: Bool { preflightTask != nil }
     var isShowingPreflightSheet: Bool = false
     var isShowingEngineSettings: Bool = false
     var engineSettingsInitialTab: EngineSettingsTab = .engines
@@ -134,11 +134,18 @@ final class AppViewModel {
     var defaultEngineID: String?
 
     var bottles: [Bottle] = []
-    var selectedBottleID: UUID?
+    var libraryIndex = LibraryIndex(bottles: [])
+    var selectedBottleID: UUID? {
+        didSet {
+            if oldValue != selectedBottleID { resetDiscovery() }
+        }
+    }
     var selectedTab: WorkspaceSection = .programs
 
-    var discoveredExecutables: [DiscoveredExecutable] = []
-    var isScanningExecutables: Bool = false
+    private var discovery: ProgramDiscovery?
+    private var scanTask: Task<ProgramDiscovery, Error>?
+    var discoveredExecutables: [DiscoveredExecutable] { discovery?.index.executables ?? [] }
+    var isScanningExecutables: Bool { scanTask != nil }
 
     var installedGraphicsPackages: [GraphicsLayerPackage] = []
     var deploymentRecords: [UUID: GraphicsDeploymentRecord] = [:]
@@ -152,11 +159,12 @@ final class AppViewModel {
     // MARK: - Transparent Preview & Live Session State
 
     var previewLaunchPlan: LaunchPlan?
-    var isRunningProcess: Bool = false
+    var activeBottleID: UUID?
+    var isRunningProcess: Bool { launchActivity.isActive }
     var isBusyWithBottleOperation: Bool = false
     var busyStatusText: String?
     var currentLaunchPlan: LaunchPlan?
-    var liveLogLines: [LogLine] = []
+    var liveLogLines = LogTail<ConsoleEntry>(capacity: maxBufferedLogLines)
     var diagnosticFindings: [DiagnosticFinding] = []
     var statusBannerMessage: String?
     var errorAlertMessage: String?
@@ -178,7 +186,6 @@ final class AppViewModel {
     private var seenDiagnosticIDs: Set<String> = []
     /// 每次启动换一个令牌，旧会话收尾时不会把新会话的状态清掉
     private var currentSessionToken: UUID?
-    private var userRequestedStop: Bool = false
     /// 本次会话出现过的诊断（不受跨会话去重影响，用于判断运行结果）
     private var sessionFindings: [String: DiagnosticFinding] = [:]
 
@@ -298,13 +305,6 @@ final class AppViewModel {
 
         // 普通模式用程序库顶部的「准备运行环境」卡片代替自动弹出技术预检
         await refreshPreflight(autoPresentIfNotReady: isAdvancedMode)
-
-        if let bottle = selectedBottle {
-            reloadSnapshots(for: bottle.id)
-            refreshDeploymentState(for: bottle)
-            await scanExecutables(for: bottle, silentIfUninitialized: true)
-            schedulePreviewLaunchPlanRefresh()
-        }
     }
 
     /// CLI 或手动编辑会直接改磁盘上的 bottle.json / graphics/index.json，App 收不到通知。
@@ -314,30 +314,39 @@ final class AppViewModel {
         guard hasBootstrapped else { return }
         reloadBottlesFromDisk()
         reloadInstalledGraphicsPackages()
-        schedulePreviewLaunchPlanRefresh()
+        if !isEnvironmentReady && !isPerformingPreflight {
+            Task { await refreshPreflight() }
+        } else {
+            schedulePreviewLaunchPlanRefresh()
+        }
     }
 
     func handleSelectedBottleChanged() async {
-        discoveredExecutables = []
         previewLaunchPlan = nil
 
         guard let bottle = selectedBottle else { return }
         reloadSnapshots(for: bottle.id)
         refreshDeploymentState(for: bottle)
-        await scanExecutables(for: bottle, silentIfUninitialized: true)
         schedulePreviewLaunchPlanRefresh()
+        await scanExecutables(for: bottle, silentIfUninitialized: true)
     }
 
     func refreshPreflight(autoPresentIfNotReady: Bool = false) async {
-        isPerformingPreflight = true
-        defer { isPerformingPreflight = false }
-
-        let report = await engineManager.runPreflight()
-        preflightReport = report
-
-        let listedEngines = (try? await engineManager.listEngines()) ?? report.discoveredEngines
-        engines = listedEngines
-        defaultEngineID = (try? await engineManager.defaultEngine())?.id
+        if let preflightTask {
+            await preflightTask.value
+            return
+        }
+        let task = Task {
+            let report = await engineManager.runPreflight()
+            let preferred = try? await engineManager.defaultEngine(in: report.discoveredEngines)
+            preflightReport = report
+            engines = report.discoveredEngines
+            defaultEngineID = preferred?.id
+        }
+        preflightTask = task
+        await task.value
+        preflightTask = nil
+        guard let report = preflightReport else { return }
 
         if autoPresentIfNotReady && !report.isReadyToLaunch {
             isShowingPreflightSheet = true
@@ -349,7 +358,7 @@ final class AppViewModel {
     func reloadBottlesFromDisk(preferredSelection: UUID? = nil) {
         do {
             let loaded = try bottleStore.listBottles()
-            bottles = loaded
+            applyBottles(loaded)
             if let preferredSelection, loaded.contains(where: { $0.id == preferredSelection }) {
                 selectedBottleID = preferredSelection
             } else if let current = selectedBottleID, loaded.contains(where: { $0.id == current }) {
@@ -358,13 +367,24 @@ final class AppViewModel {
                 selectedBottleID = loaded.first?.id
             }
 
-            for bottle in loaded {
-                if let state = try? graphicsManager.deploymentState(for: bottle) {
-                    deploymentRecords[bottle.id] = state
-                }
+            if isAdvancedMode, let bottle = selectedBottle {
+                refreshDeploymentState(for: bottle)
             }
         } catch {
             presentError(error)
+        }
+    }
+
+    private func applyBottles(_ loaded: [Bottle]) {
+        guard bottles != loaded else { return }
+        bottles = loaded
+        libraryIndex = LibraryIndex(bottles: loaded)
+        if let bottle = selectedBottle, let current = discovery {
+            if current.prefixPath != bottle.prefixPath {
+                resetDiscovery()
+            } else {
+                discovery?.updatePins(from: bottle)
+            }
         }
     }
 
@@ -402,7 +422,7 @@ final class AppViewModel {
 
     func schedulePreviewLaunchPlanRefresh() {
         previewRefreshTask?.cancel()
-        guard let bottle = selectedBottle,
+        guard isAdvancedMode, let bottle = selectedBottle,
               let engine = resolvedEngine(for: bottle)
         else {
             previewLaunchPlan = nil
@@ -461,7 +481,7 @@ final class AppViewModel {
     func setDefaultEngine(_ engineID: String) async {
         do {
             try await engineManager.setDefaultEngine(id: engineID)
-            defaultEngineID = (try? await engineManager.defaultEngine())?.id ?? engineID
+            defaultEngineID = engineID
             schedulePreviewLaunchPlanRefresh()
             if let name = engines.first(where: { $0.id == engineID })?.name {
                 showBanner("已将「\(name)」设为全局默认引擎")
@@ -595,8 +615,7 @@ final class AppViewModel {
             }
 
             reloadBottlesFromDisk(preferredSelection: created.id)
-            reloadSnapshots(for: created.id)
-            await scanExecutables(for: created, silentIfUninitialized: true)
+            // 高级工作台随选择切换加载，普通程序库无需遍历整个前缀。
             schedulePreviewLaunchPlanRefresh()
             if announce {
                 showBanner("已创建容器「\(created.name)」")
@@ -625,8 +644,7 @@ final class AppViewModel {
             }
 
             reloadBottlesFromDisk(preferredSelection: imported.id)
-            reloadSnapshots(for: imported.id)
-            await scanExecutables(for: imported, silentIfUninitialized: false)
+            // 高级工作台随选择切换加载，普通程序库无需遍历整个前缀。
             schedulePreviewLaunchPlanRefresh()
             showBanner("已导入容器「\(imported.name)」")
             return true
@@ -656,8 +674,7 @@ final class AppViewModel {
                 try self.bottleStore.cloneBottle(id: bottle.id, newName: newName)
             }
             reloadBottlesFromDisk(preferredSelection: cloned.id)
-            reloadSnapshots(for: cloned.id)
-            await scanExecutables(for: cloned, silentIfUninitialized: true)
+            // 高级工作台随选择切换加载，普通程序库无需遍历整个前缀。
             schedulePreviewLaunchPlanRefresh()
             showBanner("已克隆新容器「\(cloned.name)」")
         } catch {
@@ -676,7 +693,6 @@ final class AppViewModel {
             deploymentRecords.removeValue(forKey: bottle.id)
             snapshotsByBottle.removeValue(forKey: bottle.id)
             reloadBottlesFromDisk()
-            await handleSelectedBottleChanged()
             if bottle.isExternalPrefix {
                 showBanner("已移除容器记录「\(bottle.name)」（外部原目录已安全保留）")
             } else {
@@ -812,11 +828,7 @@ final class AppViewModel {
     }
 
     func killWineServer(for bottle: Bottle, force: Bool = false) async {
-        if isRunningProcess {
-            activeSessionTask?.cancel()
-            activeSessionTask = nil
-            isRunningProcess = false
-        }
+        if activeBottleID == bottle.id { stopActiveProcess() }
 
         guard let engine = resolvedEngine(for: bottle) else {
             presentError(VermouthError.noEngineAvailable)
@@ -920,31 +932,49 @@ final class AppViewModel {
         )
     }
 
+    private func resetDiscovery() {
+        scanTask?.cancel()
+        scanTask = nil
+        discovery = nil
+    }
+
     func scanExecutables(for bottle: Bottle, silentIfUninitialized: Bool = false) async {
-        let prefixURL = URL(fileURLWithPath: bottle.prefixPath, isDirectory: true)
-        if !FileManager.default.fileExists(atPath: prefixURL.path) {
-            discoveredExecutables = []
-            return
+        guard selectedBottleID == bottle.id else { return }
+        scanTask?.cancel()
+        let task = Task.detached(priority: .utility) { [executableScanner] in
+            try ProgramDiscovery(scanner: executableScanner, bottle: bottle)
         }
-
-        isScanningExecutables = true
-        defer { isScanningExecutables = false }
-
+        scanTask = task
+        let result = await withTaskCancellationHandler {
+            await task.result
+        } onCancel: {
+            task.cancel()
+        }
+        guard task == scanTask else { return }
+        scanTask = nil
+        guard !task.isCancelled, let current = selectedBottle,
+              current.id == bottle.id, current.prefixPath == bottle.prefixPath else { return }
         do {
-            discoveredExecutables = try executableScanner.scan(prefixPath: bottle.prefixPath)
+            var snapshot = try result.get()
+            snapshot.updatePins(from: current)
+            discovery = snapshot
         } catch {
-            discoveredExecutables = []
-            if !silentIfUninitialized {
-                presentError(error)
-            }
+            discovery = nil
+            if !silentIfUninitialized { presentError(error) }
         }
     }
 
+    func acceptInstalledPrograms(_ snapshot: ProgramDiscovery, in bottle: Bottle) {
+        guard selectedBottleID == bottle.id else { return }
+        resetDiscovery()
+        var updated = snapshot
+        updated.updatePins(from: bottle)
+        discovery = updated
+    }
+
     func isDiscoveredExecutablePinned(_ exec: DiscoveredExecutable, in bottle: Bottle) -> Bool {
-        let targetCanonical = Self.canonicalExecutableKey(exec.executablePath, prefixPath: bottle.prefixPath)
-        return bottle.apps.contains { app in
-            Self.canonicalExecutableKey(app.executablePath, prefixPath: bottle.prefixPath) == targetCanonical
-        }
+        guard let discovery, discovery.bottleID == bottle.id else { return false }
+        return discovery.isPinned(exec)
     }
 
     func pinDiscoveredExecutable(_ exec: DiscoveredExecutable, in bottle: Bottle) {
@@ -1040,21 +1070,16 @@ final class AppViewModel {
     }
 
     func launchApp(_ app: AppEntry, in bottle: Bottle, debugChannelsOverride: String? = nil) async {
-        var launchedApp = app
-        launchedApp.lastLaunchedAt = VermouthJSON.currentTimestamp()
-        saveAppEntry(launchedApp, in: bottle)
-
-        let latestBottle = (try? bottleStore.loadBottle(id: bottle.id)) ?? bottle
         if isAdvancedMode {
             selectedTab = .console
         }
         await executeLaunchTarget(
-            .appEntry(launchedApp),
-            in: latestBottle,
+            .appEntry(app),
+            in: bottle,
             debugChannelsOverride: debugChannelsOverride,
             rescanAfterExit: false,
-            activityName: launchedApp.name,
-            appID: launchedApp.id
+            activityName: app.name,
+            appID: app.id
         )
     }
 
@@ -1390,11 +1415,9 @@ final class AppViewModel {
     // MARK: - Live Process Streaming & Diagnostics (PRD §4.1E)
 
     func stopActiveProcess() {
-        userRequestedStop = true
+        guard isRunningProcess else { return }
         activeSessionTask?.cancel()
-        activeSessionTask = nil
-        isRunningProcess = false
-        launchActivity = .idle
+        finishSession()
         appendLogLine(
             LogLine(
                 timestamp: VermouthJSON.currentTimestamp(),
@@ -1405,7 +1428,7 @@ final class AppViewModel {
     }
 
     func clearConsoleLogs() {
-        liveLogLines.removeAll()
+        liveLogLines = LogTail(capacity: Self.maxBufferedLogLines)
         diagnosticFindings.removeAll()
         seenDiagnosticIDs.removeAll()
     }
@@ -1621,22 +1644,57 @@ final class AppViewModel {
         transformPlan: ((LaunchPlan) throws -> LaunchPlan)? = nil,
         onExit: (@MainActor @Sendable (LaunchOutcome) async -> Void)? = nil
     ) async {
-        // 启动前以磁盘为准：`vermouth graphics set`、手动改 bottle.json 或 CLI 装的新图形包 / 引擎
-        // 都不会通知 App，用内存副本启动会带着旧图形包或旧引擎跑起来
+        guard !isRunningProcess else {
+            showBanner("已有程序正在运行，请先停止后再启动。")
+            return
+        }
+        let sessionToken = UUID()
+        currentSessionToken = sessionToken
+        activeBottleID = staleBottle.id
+        launchActivity = .preparing(appID: appID, message: "正在读取运行配置…")
+        sessionFindings = [:]
+        previewRefreshTask?.cancel()
+        await preflightTask?.value
+        guard currentSessionToken == sessionToken else { return }
+
+        // 只重读目标容器和图形包。保留磁盘上的参数、覆写和引擎选择（L-022）。
         let bottle: Bottle
+        let launchTarget: LaunchTarget
+        let displayName: String
         do {
-            bottle = try bottleStore.loadBottle(id: staleBottle.id)
-            reloadBottlesFromDisk(preferredSelection: selectedBottleID)
-            reloadInstalledGraphicsPackages()
-            if let engineID = bottle.config.engineID, !engines.contains(where: { $0.id == engineID }) {
-                engines = try await engineManager.listEngines()
+            if case let .appEntry(app) = target {
+                let latest = try bottleStore.recordLaunch(bottleID: staleBottle.id, app: app)
+                bottle = latest.bottle
+                launchTarget = .appEntry(latest.app)
+                displayName = latest.app.name
+            } else {
+                bottle = try bottleStore.loadBottle(id: staleBottle.id)
+                launchTarget = target
+                displayName = activityName ?? bottle.name
+            }
+            if let i = bottles.firstIndex(where: { $0.id == bottle.id }), bottles[i] != bottle {
+                var updated = bottles
+                updated[i] = bottle
+                applyBottles(updated)
+            }
+            installedGraphicsPackages = try graphicsManager.listInstalledPackages()
+            if let id = bottle.config.engineID, !engines.contains(where: { $0.id == id }) {
+                let refreshed = try await engineManager.listEngines()
+                guard currentSessionToken == sessionToken else { return }
+                engines = refreshed
+                guard refreshed.contains(where: { $0.id == id }) else {
+                    throw VermouthError.engineNotFound(id: id)
+                }
             }
         } catch {
+            guard currentSessionToken == sessionToken else { return }
+            finishSession()
             presentError(error)
             return
         }
 
         guard let engine = resolvedEngine(for: bottle) else {
+            finishSession()
             if isAdvancedMode {
                 isShowingPreflightSheet = true
                 presentError(VermouthError.noEngineAvailable)
@@ -1646,16 +1704,6 @@ final class AppViewModel {
             return
         }
 
-        // Cancel any previous streaming session cleanly
-        activeSessionTask?.cancel()
-        activeSessionTask = nil
-
-        let sessionToken = UUID()
-        currentSessionToken = sessionToken
-        userRequestedStop = false
-        sessionFindings = [:]
-
-        let displayName = activityName ?? bottle.name
         let graphicsPkg = resolvedGraphicsPackage(for: bottle)
         let isFirstRun = !FileManager.default.fileExists(
             atPath: URL(fileURLWithPath: bottle.prefixPath, isDirectory: true)
@@ -1663,7 +1711,6 @@ final class AppViewModel {
         )
 
         do {
-            isRunningProcess = true
             launchActivity = .preparing(
                 appID: appID,
                 message: isFirstRun ? "首次运行，正在准备 Windows 环境（约 1 分钟）…" : "正在启动「\(displayName)」…"
@@ -1678,14 +1725,16 @@ final class AppViewModel {
 
             try await wineRunner.ensurePrefixInitialized(bottle: bottle, engine: engine)
 
+            guard currentSessionToken == sessionToken else { return }
             let basePlan = try await wineRunner.buildLaunchPlan(
                 bottle: bottle,
                 engine: engine,
-                target: target,
+                target: launchTarget,
                 graphicsPackage: graphicsPkg,
                 extraArgs: extraArgs,
                 debugChannelsOverride: debugChannelsOverride
             )
+            guard currentSessionToken == sessionToken else { return }
             let plan = try transformPlan?(basePlan) ?? basePlan
 
             currentLaunchPlan = plan
@@ -1703,7 +1752,12 @@ final class AppViewModel {
                 )
             )
 
-            let session = wineRunner.launch(plan)
+            let pipeline = ConsolePipeline { [weak self] update in
+                guard let self, self.currentSessionToken == sessionToken else { return }
+                self.liveLogLines.append(contentsOf: update.entries)
+                for finding in update.findings { self.recordDiagnosticFinding(finding) }
+            }
+            let batches = wineRunner.launchBatches(plan)
             let bottleID = bottle.id
             launchActivity = .running(appID: appID, name: displayName)
 
@@ -1711,21 +1765,11 @@ final class AppViewModel {
                 guard let self else { return }
                 var exitCode: Int32?
                 do {
-                    for try await line in session.stream {
-                        if let code = line.exitCode {
-                            exitCode = code
-                        }
-                        self.appendLogLine(line)
-                    }
+                    exitCode = try await pipeline.consume(batches)
                 } catch is CancellationError {
-                    self.appendLogLine(
-                        LogLine(
-                            timestamp: VermouthJSON.currentTimestamp(),
-                            stream: .system,
-                            text: "会话已取消"
-                        )
-                    )
+                    // 用户停止时已清理界面并使会话令牌失效。
                 } catch {
+                    guard self.currentSessionToken == sessionToken else { return }
                     self.appendLogLine(
                         LogLine(
                             timestamp: VermouthJSON.currentTimestamp(),
@@ -1741,15 +1785,13 @@ final class AppViewModel {
                 // 被新会话顶替时，不碰新会话的状态
                 guard self.currentSessionToken == sessionToken else { return }
 
-                let wasStopped = self.userRequestedStop || Task.isCancelled
                 let outcome = LaunchOutcomeEvaluator.evaluate(
                     exitCode: exitCode,
-                    wasStopped: wasStopped,
+                    wasStopped: Task.isCancelled,
                     newFindings: Array(self.sessionFindings.values)
                 )
 
-                self.isRunningProcess = false
-                self.launchActivity = .idle
+                self.finishSession()
                 if outcome.shouldNotifyUser {
                     self.lastLaunchReport = LaunchReport(
                         appID: appID,
@@ -1771,8 +1813,8 @@ final class AppViewModel {
                 }
             }
         } catch {
-            isRunningProcess = false
-            launchActivity = .idle
+            guard currentSessionToken == sessionToken else { return }
+            finishSession()
             appendLogLine(
                 LogLine(
                     timestamp: VermouthJSON.currentTimestamp(),
@@ -1784,12 +1826,15 @@ final class AppViewModel {
         }
     }
 
-    private func appendLogLine(_ line: LogLine) {
-        liveLogLines.append(line)
-        if liveLogLines.count > Self.maxBufferedLogLines + Self.logTrimHysteresis {
-            liveLogLines.removeFirst(liveLogLines.count - Self.maxBufferedLogLines)
-        }
+    private func finishSession() {
+        currentSessionToken = nil
+        activeSessionTask = nil
+        activeBottleID = nil
+        launchActivity = .idle
+    }
 
+    private func appendLogLine(_ line: LogLine) {
+        liveLogLines.append(ConsoleEntry(line))
         if line.stream != .system {
             let matches = crashDiagnoser.diagnoseLine(line.text)
             for finding in matches {
@@ -1841,7 +1886,7 @@ final class AppViewModel {
 
     // MARK: - Static Path Helpers
 
-    static func canonicalExecutableKey(_ rawPath: String, prefixPath: String) -> String {
+    nonisolated static func canonicalExecutableKey(_ rawPath: String, prefixPath: String) -> String {
         let resolved: URL
         if rawPath.hasPrefix("/") {
             resolved = URL(fileURLWithPath: rawPath)

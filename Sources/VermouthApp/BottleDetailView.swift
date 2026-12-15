@@ -499,7 +499,7 @@ struct BottleDetailView: View {
                         .strokeBorder(Color.secondary.opacity(0.15), lineWidth: 1)
                 )
             } else {
-                VStack(spacing: 6) {
+                LazyVStack(spacing: 6) {
                     ForEach(filteredDiscoveredExecutables) { exec in
                         let alreadyPinned = viewModel.isDiscoveredExecutablePinned(exec, in: bottle)
 
