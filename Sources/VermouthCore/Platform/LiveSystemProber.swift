@@ -1,4 +1,7 @@
 import Foundation
+#if os(macOS)
+import Darwin
+#endif
 
 /// 宿主机真实只读探测与 macOS Quarantine 安全清理实现（遵循 L-006 与 L-016）。
 public final class LiveSystemProber: SystemProbing, Sendable {
@@ -94,18 +97,12 @@ public final class LiveSystemProber: SystemProbing, Sendable {
         #if os(macOS)
         let expanded = Self.expandTilde(path)
         guard !expanded.isEmpty else { return false }
-        let standardized = URL(fileURLWithPath: expanded).standardizedFileURL.path
-
-        let request = CommandRequest(
-            executablePath: "/usr/bin/xattr",
-            arguments: ["-p", "com.apple.quarantine", standardized],
-            environment: [:],
-            inheritEnvironment: true
-        )
-        guard let result = try? await commandRunner.run(request) else {
-            return false
+        // 只读查询属性长度，不为每个引擎、程序与 DLL 单独启动 xattr。
+        let url = URL(fileURLWithPath: expanded).standardizedFileURL
+        return url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return false }
+            return getxattr(path, "com.apple.quarantine", nil, 0, 0, 0) >= 0
         }
-        return result.exitCode == 0
         #else
         return false
         #endif

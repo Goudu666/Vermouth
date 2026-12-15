@@ -1,4 +1,7 @@
 import Foundation
+#if os(macOS)
+import Darwin
+#endif
 import XCTest
 @testable import VermouthCore
 
@@ -540,13 +543,18 @@ final class PlatformBoundariesTests: XCTestCase {
             ["-dr", "com.apple.quarantine", safeBottleDir.standardizedFileURL.path]
         )
 
-        // 5. isQuarantined checks xattr -p exit code
-        mockRunner.setDefaultResult(CommandResult(exitCode: 0, stdout: "0081;...", stderr: ""))
-        let quarantinedTrue = await prober.isQuarantined(path: targetFile.path)
-        XCTAssertTrue(quarantinedTrue)
-        mockRunner.setDefaultResult(CommandResult(exitCode: 1, stdout: "", stderr: "No such xattr"))
-        let quarantinedFalse = await prober.isQuarantined(path: targetFile.path)
-        XCTAssertFalse(quarantinedFalse)
+        // 在测试目录直接设置扩展属性，验证只读检测不会再拉起子进程。
+        mockRunner.resetRecordedRequests()
+        let initiallyQuarantined = await prober.isQuarantined(path: targetFile.path)
+        XCTAssertFalse(initiallyQuarantined)
+        let value = "0081;66700000;Safari;"
+        let status = value.withCString { bytes in
+            setxattr(targetFile.path, "com.apple.quarantine", bytes, value.utf8.count, 0, 0)
+        }
+        XCTAssertEqual(status, 0)
+        let quarantined = await prober.isQuarantined(path: targetFile.path)
+        XCTAssertTrue(quarantined)
+        XCTAssertTrue(mockRunner.recordedRequests.isEmpty)
         #endif
     }
 

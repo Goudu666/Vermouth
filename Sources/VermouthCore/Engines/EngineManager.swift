@@ -106,6 +106,7 @@ public final class EngineManager: EngineManaging, Sendable {
 
     private static let binaryScanChunkSize = 65_536
     private static let binaryScanMaxBytes = 32 * 1024 * 1024
+    private static let maxConcurrentProbes = 3
 
     private static let markerWineDLLPathPrepend = Array("WINEDLLPATH_PREPEND".utf8)
     private static let markerWineMSync = Array("WINEMSYNC".utf8)
@@ -211,7 +212,8 @@ public final class EngineManager: EngineManaging, Sendable {
     public func runPreflight() async -> PreflightReport {
         let architecture = systemProber.hostArchitecture()
         let osVersion = systemProber.operatingSystemVersion()
-        let rosetta2Ready = await systemProber.isRosetta2Installed()
+        async let rosettaProbe = systemProber.isRosetta2Installed()
+        async let engineProbe = try? listEngines()
         let homebrewPath = systemProber.findExecutable(
             named: "brew",
             searchPaths: ["/opt/homebrew/bin", "/usr/local/bin"]
@@ -220,7 +222,8 @@ public final class EngineManager: EngineManaging, Sendable {
             named: "winetricks",
             searchPaths: ["/opt/homebrew/bin", "/usr/local/bin"]
         )
-        let discoveredEngines = (try? await listEngines()) ?? []
+        let discoveredEngines = await engineProbe ?? []
+        let rosetta2Ready = await rosettaProbe
 
         var items: [PreflightCheckItem] = []
 
@@ -417,47 +420,46 @@ public final class EngineManager: EngineManaging, Sendable {
 
     public func listEngines() async throws -> [WineEngine] {
         let config = try await configStore.load()
-        var candidates: [EngineCandidateRoot] = []
+        var candidates = injectedCandidateRoots ?? Self.defaultMacOSCandidateRoots()
+        candidates.append(contentsOf: managedCandidateRoots())
+        let customStart = candidates.count
+        candidates.append(contentsOf: config.customEngines.map {
+            EngineCandidateRoot(id: $0.id, displayName: $0.name, rootPath: $0.rootPath, source: .custom)
+        })
 
-        if let injectedCandidateRoots {
-            candidates.append(contentsOf: injectedCandidateRoots)
-        } else {
-            candidates.append(contentsOf: Self.defaultMacOSCandidateRoots())
+        // 同一轮只为每个物理根运行一次 wine --version 和二进制扫描。保留原路径供启动使用。
+        let locations = candidates.enumerated().compactMap { index, candidate -> EngineLocation? in
+            guard Self.isDirectory(atPath: Self.expandTilde(candidate.rootPath)) else { return nil }
+            return EngineLocation(candidate, root: Self.resolveEffectiveEngineRoot(candidate.rootPath), index: index)
+        }
+        let probes = await withTaskGroup(of: (String, EngineProbe?).self) { group in
+            var probes: [String: EngineProbe] = [:]
+            var scheduled = Set<String>()
+            for location in locations where scheduled.insert(location.key).inserted {
+                if scheduled.count > Self.maxConcurrentProbes, let (key, probe) = await group.next() {
+                    probes[key] = probe
+                }
+                group.addTask { [self] in
+                    (location.key, try? await inspectRoot(location))
+                }
+            }
+            for await (key, probe) in group {
+                probes[key] = probe
+            }
+            return probes
         }
 
-        // 扫描应用托管目录 $VERMOUTH_HOME/Engines/*
-        candidates.append(contentsOf: managedCandidateRoots())
-
+        // 完成顺序不参与默认引擎选择。手动登记项即使指向自动发现的同一引擎，也有自己的 ID 和名称。
         var results: [WineEngine] = []
         var seenIDs = Set<String>()
         var seenRoots = Set<String>()
-
-        for candidate in candidates {
-            if let engine = await inspectCandidateIfValid(candidate) {
-                let canonicalRoot = Self.canonicalPath(engine.rootPath)
-                if seenIDs.insert(engine.id).inserted && seenRoots.insert(canonicalRoot).inserted {
-                    results.append(engine)
-                }
-            }
+        for location in locations {
+            guard let probe = probes[location.key],
+                  seenIDs.insert(location.candidate.id).inserted,
+                  location.index >= customStart || seenRoots.insert(location.key).inserted
+            else { continue }
+            results.append(await describeEngine(location, probe: probe))
         }
-
-        // 加载用户通过 registerCustomEngine 登记的自定义引擎
-        for custom in config.customEngines {
-            let candidate = EngineCandidateRoot(
-                id: custom.id,
-                displayName: custom.name,
-                rootPath: custom.rootPath,
-                source: .custom
-            )
-            if let engine = await inspectCandidateIfValid(candidate) {
-                let canonicalRoot = Self.canonicalPath(engine.rootPath)
-                if seenIDs.insert(engine.id).inserted {
-                    seenRoots.insert(canonicalRoot)
-                    results.append(engine)
-                }
-            }
-        }
-
         return results
     }
 
@@ -486,9 +488,11 @@ public final class EngineManager: EngineManaging, Sendable {
         )
 
         // 先执行只读探测，再在单一原子 actor turn 内完成去重与持久化（B-4）
-        let engine = try await inspectCandidateStrict(candidate)
+        let location = EngineLocation(candidate, root: resolvedRoot)
+        let probe = try await inspectRoot(location)
+        let engine = await describeEngine(location, probe: probe)
         try Self.verifyDylibDependencies(of: engine)
-        let canonicalNewRoot = Self.canonicalPath(engine.rootPath)
+        let canonicalNewRoot = location.key
 
         try await configStore.mutate { config in
             if let existing = config.customEngines.first(where: {
@@ -526,7 +530,11 @@ public final class EngineManager: EngineManaging, Sendable {
     }
 
     public func defaultEngine() async throws -> WineEngine? {
-        let engines = try await listEngines()
+        try await defaultEngine(in: listEngines())
+    }
+
+    /// 复用本轮预检或列表的结果，只重读配置里的首选 ID。
+    public func defaultEngine(in engines: [WineEngine]) async throws -> WineEngine? {
         guard !engines.isEmpty else { return nil }
 
         let config = try await configStore.load()
@@ -578,13 +586,34 @@ public final class EngineManager: EngineManaging, Sendable {
             }
     }
 
-    private func inspectCandidateIfValid(_ candidate: EngineCandidateRoot) async -> WineEngine? {
-        try? await inspectCandidateStrict(candidate)
+    private struct EngineLocation: Sendable {
+        let candidate: EngineCandidateRoot
+        let root: String
+        let key: String
+        let quarantinePath: String
+        let index: Int
+
+        init(_ candidate: EngineCandidateRoot, root: String, index: Int = 0) {
+            self.candidate = candidate
+            self.root = root
+            self.key = EngineManager.canonicalPath(root)
+            self.quarantinePath = EngineManager.enclosingAppBundlePath(for: root)
+                ?? EngineManager.enclosingAppBundlePath(for: candidate.quarantineCheckPath)
+                ?? candidate.quarantineCheckPath
+            self.index = index
+        }
     }
 
-    private func inspectCandidateStrict(_ candidate: EngineCandidateRoot) async throws -> WineEngine {
-        let effectiveRoot = Self.resolveEffectiveEngineRoot(candidate.rootPath)
-        let rootURL = URL(fileURLWithPath: effectiveRoot, isDirectory: true)
+    private struct EngineProbe: Sendable {
+        let wineExecutable: String
+        let version: String
+        let capabilities: EngineCapabilities
+        let quarantinePath: String
+        let quarantined: Bool
+    }
+
+    private func inspectRoot(_ location: EngineLocation) async throws -> EngineProbe {
+        let rootURL = URL(fileURLWithPath: location.root, isDirectory: true)
 
         let binURL = rootURL.appendingPathComponent("bin", isDirectory: true)
         let wineURL = binURL.appendingPathComponent("wine", isDirectory: false)
@@ -599,22 +628,22 @@ public final class EngineManager: EngineManaging, Sendable {
 
         guard hasWine || hasWine64 else {
             throw VermouthError.invalidEngineRoot(
-                path: candidate.rootPath,
+                path: location.candidate.rootPath,
                 reason: "未在 bin/ 下找到 wine 或 wine64 可执行文件"
             )
         }
 
         guard hasWineserver else {
             throw VermouthError.invalidEngineRoot(
-                path: candidate.rootPath,
+                path: location.candidate.rootPath,
                 reason: "未在 bin/ 下找到 wineserver 可执行文件"
             )
         }
 
         // L-004: 优先采用 bin/wine（同时兼容新 WoW64 单二进制与传统双二进制），缺失时回退 bin/wine64
-        let wineBinaryPath = hasWine ? wineURL.path : wine64URL.path
-        let version = await probeWineVersion(wineBinaryPath: wineBinaryPath)
-        let majorVersion = Self.parseMajorVersion(from: version)
+        let wineBinary = hasWine ? wineURL : wine64URL
+        async let versionProbe = probeWineVersion(wineBinaryPath: wineBinary.path)
+        async let quarantineProbe = isQuarantined(at: location.quarantinePath, binary: wineBinary.path)
 
         let hasI386Windows = Self.isDirectory(atPath: rootURL.appendingPathComponent("lib/wine/i386-windows").path)
             || Self.isDirectory(atPath: rootURL.appendingPathComponent("lib64/wine/i386-windows").path)
@@ -625,23 +654,25 @@ public final class EngineManager: EngineManaging, Sendable {
         let hasX64Unix = Self.isDirectory(atPath: rootURL.appendingPathComponent("lib/wine/x86_64-unix").path)
             || Self.isDirectory(atPath: rootURL.appendingPathComponent("lib64/wine/x86_64-unix").path)
 
+        let binaryProbePaths = [
+            rootURL.appendingPathComponent("lib/wine/x86_64-unix/ntdll.so").path,
+            rootURL.appendingPathComponent("lib64/wine/x86_64-unix/ntdll.so").path,
+            wineserverURL.path,
+            wineBinary.path,
+        ]
+        let foundMarkers = Self.scanFilesForMarkers(
+            paths: binaryProbePaths,
+            markers: [Self.markerWineDLLPathPrepend, Self.markerWineMSync]
+        )
+
+        let version = await versionProbe
+        let majorVersion = Self.parseMajorVersion(from: version)
         let isNewWoW64 = hasI386Windows
             && !hasI386Unix
             && !hasWine32on64
             && ((majorVersion ?? 0) >= 9 || !hasWine64)
         let supports32Bit = isNewWoW64 || hasI386Unix || hasWine32on64 || (hasWine && hasI386Windows)
         let supports64Bit = hasX64Windows || hasX64Unix || hasWine64
-
-        let binaryProbePaths = [
-            rootURL.appendingPathComponent("lib/wine/x86_64-unix/ntdll.so").path,
-            rootURL.appendingPathComponent("lib64/wine/x86_64-unix/ntdll.so").path,
-            wineserverURL.path,
-            wineBinaryPath,
-        ]
-        let foundMarkers = Self.scanFilesForMarkers(
-            paths: binaryProbePaths,
-            markers: [Self.markerWineDLLPathPrepend, Self.markerWineMSync]
-        )
 
         let capabilities = EngineCapabilities(
             supports32Bit: supports32Bit,
@@ -651,34 +682,49 @@ public final class EngineManager: EngineManaging, Sendable {
             supportsWineDLLPathPrepend: foundMarkers.contains(0)
         )
 
-        let quarantinePath = Self.enclosingAppBundlePath(for: effectiveRoot)
-            ?? Self.enclosingAppBundlePath(for: candidate.quarantineCheckPath)
-            ?? candidate.quarantineCheckPath
-        var quarantined = await systemProber.isQuarantined(path: quarantinePath)
-        if !quarantined && quarantinePath != wineBinaryPath {
-            quarantined = await systemProber.isQuarantined(path: wineBinaryPath)
-        }
+        return EngineProbe(
+            wineExecutable: wineBinary.lastPathComponent,
+            version: version,
+            capabilities: capabilities,
+            quarantinePath: location.quarantinePath,
+            quarantined: await quarantineProbe
+        )
+    }
 
+    private func isQuarantined(at path: String, binary: String) async -> Bool {
+        if await systemProber.isQuarantined(path: path) { return true }
+        guard path != binary else { return false }
+        return await systemProber.isQuarantined(path: binary)
+    }
+
+    private func describeEngine(_ location: EngineLocation, probe: EngineProbe) async -> WineEngine {
+        let candidate = location.candidate
+        let bin = URL(fileURLWithPath: location.root, isDirectory: true).appendingPathComponent("bin", isDirectory: true)
+        let wineBinaryPath = bin.appendingPathComponent(probe.wineExecutable, isDirectory: false).path
+        // 指向同一引擎的别名仍可能各自指定不同的隔离检查路径。
+        let quarantined = location.quarantinePath == probe.quarantinePath
+            ? probe.quarantined
+            : await isQuarantined(at: location.quarantinePath, binary: wineBinaryPath)
         let formattedName: String
         if candidate.source == .custom {
             formattedName = candidate.displayName
         } else {
             formattedName = Self.formatDiscoveredName(
                 baseName: candidate.displayName,
-                version: version,
-                isNewWoW64: isNewWoW64
+                version: probe.version,
+                isNewWoW64: probe.capabilities.isNewWoW64
             )
         }
 
         return WineEngine(
             id: candidate.id,
             name: formattedName,
-            rootPath: effectiveRoot,
+            rootPath: location.root,
             wineBinaryPath: wineBinaryPath,
-            wineserverPath: wineserverURL.path,
-            version: version,
+            wineserverPath: bin.appendingPathComponent("wineserver", isDirectory: false).path,
+            version: probe.version,
             source: candidate.source,
-            capabilities: capabilities,
+            capabilities: probe.capabilities,
             isQuarantined: quarantined
         )
     }
@@ -686,7 +732,7 @@ public final class EngineManager: EngineManaging, Sendable {
     /// 自定义引擎（如单独拷出来的 Sikarugir `wswine.bundle`）常缺 `@rpath` 依赖，
     /// 登记成功后才在运行时报 `dyld: Library not loaded: @rpath/libinotify.0.dylib`。
     /// 登记前检查 `bin/wine`、`bin/wineserver` 与 `x86_64-unix/ntdll.so`，缺库时列出来并拒绝登记。
-    /// 只用于用户手动登记：自动发现的引擎走 `inspectCandidateIfValid`，在那里抛错会让引擎静默消失。
+    /// 只用于用户手动登记：在自动发现的 `inspectRoot` 里抛错会让引擎静默消失。
     internal static func verifyDylibDependencies(of engine: WineEngine) throws {
         let rootURL = URL(fileURLWithPath: engine.rootPath, isDirectory: true)
         let ntdllCandidates = [
@@ -879,14 +925,13 @@ public final class EngineManager: EngineManaging, Sendable {
     /// 对指定二进制文件执行有限范围分块只读字节扫描，检测 ASCII 符号标记（支持跨 64KB 边界匹配）。
     internal static func scanFilesForMarkers(paths: [String], markers: [[UInt8]]) -> Set<Int> {
         var found = Set<Int>()
-        guard !markers.isEmpty else { return found }
-        let maxMarkerLength = markers.map(\.count).max() ?? 0
-        guard maxMarkerLength > 0 else { return found }
+        var pending = markers.enumerated().compactMap { index, bytes in
+            bytes.isEmpty ? nil : (index: index, marker: Data(bytes))
+        }
+        guard let maxLength = pending.map({ $0.marker.count }).max() else { return found }
+        let overlapLength = maxLength - 1
 
         for path in paths {
-            if found.count == markers.count {
-                break
-            }
             guard let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: path)) else {
                 continue
             }
@@ -895,9 +940,9 @@ public final class EngineManager: EngineManaging, Sendable {
             }
 
             var totalBytesRead = 0
-            var overlap: [UInt8] = []
+            var overlap = Data()
 
-            while totalBytesRead < binaryScanMaxBytes && found.count < markers.count {
+            while totalBytesRead < binaryScanMaxBytes {
                 let remainingAllowance = binaryScanMaxBytes - totalBytesRead
                 let readSize = min(binaryScanChunkSize, remainingAllowance)
                 guard let chunk = try? handle.read(upToCount: readSize), !chunk.isEmpty else {
@@ -905,50 +950,22 @@ public final class EngineManager: EngineManaging, Sendable {
                 }
                 totalBytesRead += chunk.count
 
-                var window: [UInt8] = []
-                window.reserveCapacity(overlap.count + chunk.count)
-                window.append(contentsOf: overlap)
-                window.append(contentsOf: chunk)
-
-                for (index, marker) in markers.enumerated() where !found.contains(index) {
-                    if containsSubsequence(window, needle: marker) {
-                        found.insert(index)
+                // 大块交给 Foundation 搜索，只有可能跨边界的首尾少量字节需要拼接。
+                overlap.append(chunk.prefix(overlapLength))
+                pending.removeAll { index, marker in
+                    guard chunk.range(of: marker) != nil || overlap.range(of: marker) != nil else {
+                        return false
                     }
+                    found.insert(index)
+                    return true
                 }
-
-                let overlapLength = min(maxMarkerLength - 1, window.count)
-                if overlapLength > 0 {
-                    overlap = Array(window[(window.count - overlapLength)...])
-                } else {
-                    overlap.removeAll(keepingCapacity: true)
-                }
+                if pending.isEmpty { return found }
+                let tail = chunk.count >= overlapLength ? chunk : overlap
+                overlap = Data(tail.suffix(overlapLength))
             }
         }
 
         return found
-    }
-
-    private static func containsSubsequence(_ haystack: [UInt8], needle: [UInt8]) -> Bool {
-        guard !needle.isEmpty, haystack.count >= needle.count else { return false }
-        let firstByte = needle[0]
-        let lastStart = haystack.count - needle.count
-        var index = 0
-        while index <= lastStart {
-            if haystack[index] == firstByte {
-                var matched = true
-                for offset in 1..<needle.count {
-                    if haystack[index + offset] != needle[offset] {
-                        matched = false
-                        break
-                    }
-                }
-                if matched {
-                    return true
-                }
-            }
-            index += 1
-        }
-        return false
     }
 
     private static func isRegularFile(atPath path: String) -> Bool {

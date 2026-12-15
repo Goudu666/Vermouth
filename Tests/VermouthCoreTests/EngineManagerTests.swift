@@ -824,6 +824,7 @@ final class EngineManagerTests: XCTestCase {
             candidateRoots: [appCandidate, homebrewCandidate]
         )
         let enginesAppFirst = try await managerAppFirst.listEngines()
+        XCTAssertEqual(runner.recordedRequests.count, 1, "同一物理引擎只启动一次版本探测")
         XCTAssertEqual(enginesAppFirst.count, 1, "Homebrew symlink must deduplicate with enclosing .app engine")
         let engineAppFirst = try XCTUnwrap(enginesAppFirst.first)
         XCTAssertEqual(engineAppFirst.id, "app-wine-stable")
@@ -841,6 +842,7 @@ final class EngineManagerTests: XCTestCase {
             candidateRoots: [homebrewCandidate, appCandidate]
         )
         let enginesBrewFirst = try await managerBrewFirst.listEngines()
+        XCTAssertEqual(runner.recordedRequests.count, 2, "后续刷新应重新探测，不能跨轮沿用旧结果")
         XCTAssertEqual(enginesBrewFirst.count, 1, "Deduplication must hold regardless of candidate ordering")
         let engineBrewFirst = try XCTUnwrap(enginesBrewFirst.first)
         XCTAssertEqual(
@@ -852,6 +854,36 @@ final class EngineManagerTests: XCTestCase {
         XCTAssertTrue(engineBrewFirst.capabilities.supports64Bit)
         XCTAssertTrue(engineBrewFirst.capabilities.supportsMSync)
         XCTAssertTrue(engineBrewFirst.capabilities.supportsWineDLLPathPrepend)
+    }
+
+    func testPreflightSharesProbeWithRegisteredAliasAndPreservesSelectionOrder() async throws {
+        let candidates = try (0..<4).map { index in
+            let root = try createFakeWineEngine(
+                named: "engine-\(index)", includeWine: true, includeWine64: false, includeWineserver: true,
+                libSubdirectories: ["lib/wine/x86_64-windows"], ntdllPayload: nil
+            )
+            return EngineCandidateRoot(
+                id: "engine-\(index)", displayName: "Wine", rootPath: root.path, source: .managed
+            )
+        }
+        let alias = tempDir.appendingPathComponent("custom-link")
+        try FileManager.default.createSymbolicLink(atPath: alias.path, withDestinationPath: candidates[0].rootPath)
+        let custom = CustomEngineEntry(id: "my-wine", name: "自定义名称", rootPath: alias.path)
+        try VermouthJSON.writeAtomically(
+            EnginesConfigFile(defaultEngineID: custom.id, customEngines: [custom]), to: paths.enginesConfigURL
+        )
+        let runner = MockCommandRunner(defaultResult: CommandResult(exitCode: 0, stdout: "wine-11.0", stderr: ""))
+        let manager = EngineManager(
+            paths: paths, commandRunner: runner, systemProber: MockSystemProber(), candidateRoots: candidates
+        )
+
+        let report = await manager.runPreflight()
+        let selected = try await manager.defaultEngine(in: report.discoveredEngines)
+        XCTAssertEqual(report.discoveredEngines.map(\.id), candidates.map(\.id) + [custom.id])
+        XCTAssertEqual(selected?.name, custom.name)
+        XCTAssertEqual(selected?.rootPath, alias.path)
+        XCTAssertEqual(selected?.version, "wine-11.0")
+        XCTAssertEqual(runner.recordedRequests.count, candidates.count)
     }
 
     // MARK: - Swift 6 Concurrency Safety & B-4 Atomic Config Mutations
