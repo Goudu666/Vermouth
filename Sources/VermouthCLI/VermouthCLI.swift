@@ -155,12 +155,8 @@ struct CLIContext: Sendable {
             throw VermouthError.engineNotFound(id: configuredID)
         }
 
-        if let defaultEngine = try await engineManager.defaultEngine() {
+        if let defaultEngine = try await engineManager.defaultEngine(in: engines) {
             return defaultEngine
-        }
-
-        if let first = engines.first {
-            return first
         }
 
         throw VermouthError.noEngineAvailable

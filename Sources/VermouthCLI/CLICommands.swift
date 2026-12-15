@@ -66,7 +66,6 @@ enum CLICommands: Sendable {
                 return 0
             }
             let engines = try await context.engineManager.listEngines()
-            let defaultEngine = try await context.engineManager.defaultEngine()
             if parsed.isJSON {
                 try CLIOutput.printJSON(engines)
                 return 0
@@ -75,6 +74,7 @@ enum CLICommands: Sendable {
                 CLIOutput.writeStdout("No Wine engines found. Install Wine via Homebrew or register one with 'vermouth engine add <name> <root-path>'.")
                 return 0
             }
+            let defaultEngine = try await context.engineManager.defaultEngine(in: engines)
             for engine in engines {
                 let marker = engine.id == defaultEngine?.id ? "*" : " "
                 var caps: [String] = []
@@ -800,34 +800,32 @@ enum CLICommands: Sendable {
         }
 
         try await context.wineRunner.ensurePrefixInitialized(bottle: bottle, engine: engine)
-        let session = context.wineRunner.launch(plan)
-
-        let maxBufferedLines = 20_000
-        var collectedLogs: [String] = []
+        let batches = context.wineRunner.launchBatches(plan)
+        var collectedLogs = LogTail<String>(capacity: 20_000)
         var exitCode: Int32 = 0
 
-        for try await logLine in session.stream {
-            switch logLine.stream {
-            case .stdout:
-                CLIOutput.writeStdout(logLine.text)
-                appendCapped(logLine.text, to: &collectedLogs, limit: maxBufferedLines)
-            case .stderr:
-                CLIOutput.writeStderr(logLine.text)
-                appendCapped(logLine.text, to: &collectedLogs, limit: maxBufferedLines)
-            case .system:
-                if let code = logLine.exitCode {
-                    exitCode = code
+        for try await batch in batches {
+            for line in batch {
+                switch line.stream {
+                case .stdout:
+                    CLIOutput.writeStdout(line.text)
+                case .stderr:
+                    CLIOutput.writeStderr(line.text)
+                case .system:
+                    if let code = line.exitCode { exitCode = code }
+                    continue
                 }
+                collectedLogs.append(line.text)
             }
         }
 
         if exitCode != 0 {
             let findings = context.diagnoser.diagnose(
-                logs: collectedLogs,
+                logs: Array(collectedLogs),
                 preflightWarnings: plan.warnings
             )
             CLIOutput.writeStderr("")
-            CLIOutput.writeStderr("Process exited with code \(exitCode). Log saved to: \(session.logFilePath)")
+            CLIOutput.writeStderr("Process exited with code \(exitCode). Log saved to: \(plan.logFilePath)")
             if !findings.isEmpty {
                 CLIOutput.writeStderr("Crash Diagnostics:")
                 CLIOutput.printFindings(findings, toStderr: true)
@@ -835,13 +833,6 @@ enum CLICommands: Sendable {
         }
 
         return exitCode
-    }
-
-    private static func appendCapped(_ line: String, to buffer: inout [String], limit: Int) {
-        if buffer.count >= limit {
-            buffer.removeFirst(buffer.count - limit + 1)
-        }
-        buffer.append(line)
     }
 
     // MARK: - 6. Scan & Diagnose
@@ -891,8 +882,7 @@ enum CLICommands: Sendable {
         let data = try Data(contentsOf: fileURL)
         // Lossy UTF-8 decoding handles GBK/Shift-JIS Wine log lines safely (L-009)
         let content = String(decoding: data, as: UTF8.self)
-        let lines = content.split(whereSeparator: \.isNewline).map(String.init)
-        let findings = context.diagnoser.diagnose(logs: lines, preflightWarnings: [])
+        let findings = context.diagnoser.diagnose(logs: [content])
 
         if parsed.isJSON {
             try CLIOutput.printJSON(findings)
